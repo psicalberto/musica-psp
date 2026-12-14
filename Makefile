@@ -7,5 +7,6 @@ CFLAGS = -O2 -Wall -Wno-format-truncation $(EXTRA_CFLAGS)
 ASFLAGS = $(CFLAGS)
 EXTRA_TARGETS = EBOOT.PBP
 PSP_EBOOT_TITLE = Musica PSP
+PSP_EBOOT_ICON = ICON0.PNG
 PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak

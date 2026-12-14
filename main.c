@@ -12,6 +12,9 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <pspdebug.h>
+#include <pspdisplay.h>
 #include <strings.h>
 #include "decoder.h"
 #include "ui.h"
@@ -29,9 +32,9 @@ static void shot(const char *name) {
 }
 #endif
 
-PSP_MODULE_INFO("MusicaPSP", 0, 0, 3);
+PSP_MODULE_INFO("MusicaPSP", 0, 0, 4);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
-PSP_HEAP_SIZE_KB(-4096);
+PSP_HEAP_SIZE_KB(16384); /* fija: dejar memoria libre para ARK-4, codecs e hilos */
 
 #define MAX_TRACKS 2048
 #define PATH_LEN 256
@@ -39,11 +42,35 @@ PSP_HEAP_SIZE_KB(-4096);
 static char (*tracks)[PATH_LEN];
 static int ntracks = 0;
 
-static volatile int g_running = 1, g_req = -1, g_stop = 0, g_cur = -1, g_paused = 0, g_shuffle = 0;
+static volatile int g_running = 1;
+static volatile int g_req = -1, g_stop = 0, g_cur = -1, g_paused = 0, g_shuffle = 0;
 static volatile int g_vol = PSP_AUDIO_VOLUME_MAX * 7 / 10;
 static volatile int g_pos = 0, g_len = 0, g_rate = 0, g_kbps = 0, g_chans = 0, g_bits = 0, g_srate = 0;
 static volatile const char *g_fmt = "";
 int dec_len, dec_bits, dec_src_rate;
+
+/* ---------- registro de arranque (log.txt en la carpeta de la app) ---------- */
+static char g_logpath[300] = "ms0:/PSP/GAME/MusicaPSP/log.txt";
+static void logmsg(const char *fmt, ...) {
+    char b[300];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof b - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof b - 2) n = sizeof b - 2;
+    b[n++] = '\n';
+    SceUID f = sceIoOpen(g_logpath, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+    if (f >= 0) { sceIoWrite(f, b, n); sceIoClose(f); }
+}
+/* muestra el error en pantalla y espera a que se pulse HOME */
+static volatile int g_running;
+static void fatal(const char *msg, const char *detail) {
+    logmsg("ERROR: %s %s", msg, detail ? detail : "");
+    pspDebugScreenInit();
+    pspDebugScreenPrintf("\n  Musica PSP no pudo arrancar\n\n  %s\n  %s\n\n  Detalle guardado en log.txt\n  Pulsa HOME para salir.\n", msg, detail ? detail : "");
+    while (g_running) sceDisplayWaitVblankStart();
+    sceKernelExitGame();
+}
 
 /* ---------- salida con HOME ---------- */
 static int exit_cb(int a, int b, void *c) { g_running = 0; return 0; }
@@ -169,25 +196,48 @@ int main(int argc, char *argv[]) {
         *strrchr(appdir, '/') = 0;
     }
 
+    snprintf(g_logpath, sizeof g_logpath, "%s/log.txt", appdir);
+    sceIoRemove(g_logpath);
+    logmsg("Musica PSP v0.4.1 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
+    logmsg("carpeta=%s memoria libre=%d KB", appdir, (int)(sceKernelTotalFreeMemSize() / 1024));
+
     SDL_SetMainReady();
-    if (SDL_Init(SDL_INIT_VIDEO) < 0) { sceKernelExitGame(); return 0; }
+    if (SDL_Init(SDL_INIT_VIDEO) < 0) fatal("SDL_Init fallo:", SDL_GetError());
+    logmsg("SDL_Init ok");
     SDL_Window *win = SDL_CreateWindow("Musica PSP", 0, 0, 480, 272, 0);
+    if (!win) fatal("No se pudo crear la ventana:", SDL_GetError());
+    logmsg("ventana ok");
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!ren) { logmsg("renderer con vsync fallo: %s", SDL_GetError()); ren = SDL_CreateRenderer(win, -1, 0); }
+    if (!ren) fatal("No se pudo crear el renderizador:", SDL_GetError());
+    logmsg("renderer ok");
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    if (ui_init(ren, appdir) < 0) { SDL_Quit(); sceKernelExitGame(); return 0; }
+    int ue = ui_init(ren, appdir);
+    if (ue < 0) {
+        char b[200];
+        snprintf(b, sizeof b, "codigo %d, %s (fuentes en %s/fonts)", ue, SDL_GetError(), appdir);
+        SDL_Quit();
+        fatal("No se pudieron cargar las fuentes:", b);
+    }
+    logmsg("fuentes ok");
 
     tracks = malloc(MAX_TRACKS * PATH_LEN);
+    logmsg("buscando canciones...");
     scan("ms0:/MUSIC", 0);
     scan("ef0:/MUSIC", 0); /* memoria interna de la PSP Go */
+    if (!tracks) fatal("Sin memoria para la lista de canciones", NULL);
     qsort(tracks, ntracks, PATH_LEN, cmp);
+    logmsg("canciones encontradas: %d", ntracks);
     srand(sceKernelGetSystemTimeLow());
 
     int err = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
     if (err >= 0 || err == 0x80020139) err = sceUtilityLoadModule(PSP_MODULE_AV_MP3);
-    if (err >= 0 || err == 0x80020139) sceMp3InitResource();
+    if (err >= 0 || err == 0x80020139) err = sceMp3InitResource();
+    logmsg("modulos MP3: 0x%08X", err);
 
     SceUID at = sceKernelCreateThread("audio", audio_thread, 0x12, 0x40000, PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, 0);
     sceKernelStartThread(at, 0, 0);
+    logmsg("hilo de audio 0x%08X, entrando al bucle principal", at);
 
     UiState st;
     memset(&st, 0, sizeof st);
