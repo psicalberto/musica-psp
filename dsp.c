@@ -1,7 +1,9 @@
 /* Ecualizador de 5 bandas (biquads RBJ en coma flotante) y medida del vumetro.
  * Coste medido a mano: ~5 multiplicaciones y 4 sumas por muestra y banda activa;
  * 5 bandas x 2 canales x 1024 cuadros ~ 1,2 ms a 222 MHz (el bloque dura ~23 ms).
- * Las bandas a 0 dB no se calculan, y con todo a 0 el ecualizador no gasta nada. */
+ * Las bandas a 0 dB no se calculan, y con todo a 0 el ecualizador no gasta nada.
+ * Para no perder volumen se atenua solo la mitad de la mayor subida y un limitador
+ * suave evita que los picos se recorten de golpe. */
 #include <math.h>
 #include <string.h>
 #include "dsp.h"
@@ -28,10 +30,11 @@ typedef struct { float b0, b1, b2, a1, a2; } Coef;
 typedef struct { float x1, x2, y1, y2; } State;
 static Coef coef[EQ_BANDS];
 static State st[EQ_BANDS][2];
-static int active[EQ_BANDS], nactive;
-static float pre = 1.0f;                     /* atenuacion previa para no saturar */
+static int active[EQ_BANDS], nactive, was_active[EQ_BANDS];
+static float pre = 1.0f, pre_old = 1.0f;     /* atenuacion previa (se cambia poco a poco) */
 static unsigned used_ver = 0;
 static int used_rate = 0;
+static float wb[2][2048];                    /* bloque en coma flotante, por canal */
 
 void dsp_set_eq(const int *db) {
     for (int b = 0; b < EQ_BANDS; b++) {
@@ -45,10 +48,10 @@ void dsp_set_eq(const int *db) {
 void dsp_reset(void) { memset(st, 0, sizeof st); }
 
 /* formulas de Robert Bristow-Johnson ("Audio EQ Cookbook") */
-static void design(int b, int rate) {
+static void design(int b, int gain, int rate) {
     float f = eq_freq[b];
     if (f > 0.45f * rate) f = 0.45f * rate;            /* por debajo de Nyquist */
-    float A = powf(10.0f, g_db[b] / 40.0f);
+    float A = powf(10.0f, gain / 40.0f);
     float w = 2.0f * (float)M_PI * f / rate, cw = cosf(w), sw = sinf(w);
     float b0, b1, b2, a0, a1, a2;
     if (b == 0 || b == EQ_BANDS - 1) {                  /* estanterias (S = 1) */
@@ -71,39 +74,57 @@ static void design(int b, int rate) {
     coef[b].a1 = a1 / a0; coef[b].a2 = a2 / a0;
 }
 static void update(int rate) {
-    int maxdb = 0;
+    int db[EQ_BANDS], maxdb = 0;
+    for (int b = 0; b < EQ_BANDS; b++) db[b] = g_db[b];   /* copia: valores coherentes */
     nactive = 0;
     for (int b = 0; b < EQ_BANDS; b++) {
-        if (g_db[b] > maxdb) maxdb = g_db[b];
-        if (g_db[b] != 0) { design(b, rate); active[nactive++] = b; }
+        if (db[b] > maxdb) maxdb = db[b];
+        if (db[b] != 0) {
+            design(b, db[b], rate);
+            if (!was_active[b]) memset(st[b], 0, sizeof st[b]);   /* banda nueva: sin memoria vieja */
+            active[nactive++] = b;
+        }
+        was_active[b] = db[b] != 0;
     }
-    /* bajar antes lo que mas se sube, para no recortar los picos */
-    pre = powf(10.0f, -maxdb / 20.0f);
+    /* se baja la mitad de la mayor subida; el limitador suave se encarga del resto */
+    pre = powf(10.0f, -maxdb / 40.0f);
     used_rate = rate;
 }
+/* limitador suave: lineal hasta -2,5 dBFS y luego se curva hacia 32767 sin recortar */
+static inline int soft(float x) {
+    const float T = 24576.0f, L = 32767.0f - 24576.0f;
+    float a = x < 0 ? -x : x;
+    if (a > T) { a = T + L * tanhf((a - T) / L); x = x < 0 ? -a : a; }
+    return (int)x;
+}
 
-void dsp_process(short *buf, int frames, int rate) {
+void dsp_process(short *buf, int frames, int rate, int meter) {
     unsigned v = g_ver;
     if (v != used_ver || rate != used_rate) { used_ver = v; update(rate); }
-    if (nactive > 0) {
-        for (int c = 0; c < 2; c++) {
-            for (int i = 0; i < frames; i++) {
-                float x = buf[2 * i + c] * pre;
-                for (int k = 0; k < nactive; k++) {
-                    int b = active[k];
-                    const Coef *q = &coef[b];
-                    State *s = &st[b][c];
-                    float y = q->b0 * x + q->b1 * s->x1 + q->b2 * s->x2 - q->a1 * s->y1 - q->a2 * s->y2;
-                    s->x2 = s->x1; s->x1 = x;
-                    s->y2 = s->y1; s->y1 = y + 1e-20f;    /* evita numeros subnormales (lentos) */
-                    x = y;
+    if (frames > 2048) frames = 2048;
+    if (nactive > 0 || pre_old != 1.0f) {
+        /* la atenuacion previa pasa de la vieja a la nueva a lo largo del bloque */
+        float g = pre_old, dg = (pre - pre_old) / frames;
+        for (int i = 0; i < frames; i++, g += dg) { wb[0][i] = buf[2 * i] * g; wb[1][i] = buf[2 * i + 1] * g; }
+        pre_old = pre;
+        /* banda a banda, con coeficientes y estado en registros */
+        for (int k = 0; k < nactive; k++) {
+            const Coef q = coef[active[k]];
+            for (int c = 0; c < 2; c++) {
+                State s = st[active[k]][c];
+                float *w = wb[c];
+                for (int i = 0; i < frames; i++) {
+                    float x = w[i];
+                    float y = q.b0 * x + q.b1 * s.x1 + q.b2 * s.x2 - q.a1 * s.y1 - q.a2 * s.y2;
+                    s.x2 = s.x1; s.x1 = x; s.y2 = s.y1; s.y1 = y + 1e-20f;   /* sin subnormales */
+                    w[i] = y;
                 }
-                int o = (int)x;
-                if (o > 32767) o = 32767; else if (o < -32768) o = -32768;
-                buf[2 * i + c] = (short)o;
+                st[active[k]][c] = s;
             }
         }
+        for (int i = 0; i < frames; i++) { buf[2 * i] = (short)soft(wb[0][i]); buf[2 * i + 1] = (short)soft(wb[1][i]); }
     }
+    if (!meter) { dsp_rms[0] = dsp_rms[1] = dsp_peak[0] = dsp_peak[1] = 0; return; }
     /* vumetro */
     int pk[2] = { 0, 0 };
     float sum[2] = { 0, 0 };

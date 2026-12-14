@@ -2,6 +2,7 @@
 #define UI_H
 #include <SDL2/SDL.h>
 #include "library.h"
+#include "dsp.h"
 
 enum { STYLE_HIFI, STYLE_CASETE, STYLE_VINILO, STYLE_COUNT };
 enum { SCREEN_LIBRARY, SCREEN_PLAYING };
@@ -22,7 +23,7 @@ typedef struct {
     /* vumetro (ultimo bloque de audio, 0..32767) */
     int vu_rms[2], vu_peak[2];
     /* ecualizador */
-    int eq_open, eq_band, eq_preset, eq_db[5];
+    int eq_open, eq_band, eq_preset, eq_db[EQ_BANDS];
 } UiState;
 
 #define LIB_ROWS 6

@@ -1,4 +1,4 @@
-/* Musica PSP v0.6 - reproductor de musica para PSP con interfaz grafica
+/* Musica PSP v0.6.1 - reproductor de musica para PSP con interfaz grafica
  * MP3 (Media Engine o mpg123), OGG Vorbis y FLAC; estilos Hi-Fi, casete y vinilo. */
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
@@ -187,6 +187,9 @@ static int play_track(int i) {
     int result = 1, cur = 0, mhz = d->cpu_mhz;
     long played = 0;
     dsp_reset();
+#ifdef PERF
+    unsigned last_out = 0;   /* por cancion: el hueco entre pistas no cuenta como retraso */
+#endif
     if (sceAudioSRCChReserve(BLOCK, rate, 2) >= 0) {
         g_rate = rate; g_chans = ch; g_kbps = kbps; g_fmt = d->name;
         g_len = dec_len; g_bits = dec_bits; g_srate = dec_src_rate;
@@ -195,14 +198,13 @@ static int play_track(int i) {
             if (g_req >= 0 || g_stop) { result = 0; break; }
             if (g_paused) { sceKernelDelayThread(20000); continue; }
 #ifdef PERF
-            static unsigned last_out = 0;
             unsigned t0 = sceKernelGetSystemTimeLow();
 #endif
             /* con HOLD y MP3 por el Media Engine basta una CPU mas lenta (ahorra bateria) */
             int want = (g_hold && d == &dec_mp3) ? 133 : d->cpu_mhz;
             if (want != mhz) { set_cpu(want); mhz = want; }
             int n = d->read(outbuf[cur], BLOCK);
-            if (n > 0) dsp_process(outbuf[cur], n, rate);   /* ecualizador y vumetro */
+            if (n > 0) dsp_process(outbuf[cur], n, rate, !g_hold);   /* ecualizador y vumetro */
 #ifdef PERF
             unsigned t1 = sceKernelGetSystemTimeLow();
             if (t1 - t0 > p_dec_max) p_dec_max = t1 - t0;
@@ -224,6 +226,7 @@ static int play_track(int i) {
         while (sceAudioSRCChRelease() < 0) sceKernelDelayThread(1000);
     }
     d->close();
+    if (mhz != 222) set_cpu(222);   /* si se bajo por HOLD, volver a la normal */
     return result;
 }
 /* ---------- cola (llamar con g_qlock tomado) ---------- */
@@ -304,7 +307,7 @@ int main(int argc, char *argv[]) {
     snprintf(g_cfgpath, sizeof g_cfgpath, "%s/ajustes.txt", appdir);
     load_settings();
     sceIoRemove(g_logpath);
-    logmsg("Musica PSP v0.6 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
+    logmsg("Musica PSP v0.6.1 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
     logmsg("carpeta=%s memoria libre=%d KB", appdir, (int)(sceKernelTotalFreeMemSize() / 1024));
 
     SDL_SetMainReady();

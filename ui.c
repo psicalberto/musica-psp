@@ -301,10 +301,19 @@ static void transport(const UiState *s, int x, int cy, Uint32 fg, Uint32 dim, Ui
     glyph(x + 84, gy, B_CIRCLE, NULL, dim);
     glyph(x + 128 - txtw(b8, "R") / 2, gy, B_TEXT, "R", dim);
 }
+static int g_eq_shown;   /* panel del ecualizador abierto: las ayudas son las suyas */
 static void bottom_hints(int y, Uint32 bg, Uint32 line, Uint32 c) {
     rect(0, y, W, H - y, bg);
     if (line) rect(0, y, W, 1, line);
     int x = 10; y += 4;
+    if (g_eq_shown) {
+        x = hint(x, y, B_LEFTRIGHT, NULL, "Banda", c);
+        x = hint(x, y, B_UPDOWN, NULL, "Nivel", c);
+        x = hint(x, y, B_TEXT, "L/R", "Preajuste", c);
+        x = hint(x, y, B_CIRCLE, NULL, "Cerrar", c);
+        hint(x, y, B_SQUARE, NULL, "Parar", c);
+        return;
+    }
     x = hint(x, y, B_CIRCLE, NULL, "Pausa", c);
     x = hint(x, y, B_TEXT, "L/R", "Pista", c);
     x = hint(x, y, B_TRI, NULL, "Aleatorio", c);
@@ -328,8 +337,8 @@ static void draw_hifi(const UiState *s) {
     transport(s, x + (w - 140) / 2, 175, TEXT, GREY, TEXT, BG);
     /* vumetro estereo con escala en dB */
     int vx = 34, vw = W - vx - 36;
-    txt(b8, "L", 18, 207, GREY, 0, 0);
-    txt(b8, "R", 18, 220, GREY, 0, 0);
+    txt(f9, "L", 19, 205, GREY, 0, 0);
+    txt(f9, "R", 19, 218, GREY, 0, 0);
     vu_bar(vx, 210, vw, 7, 48, 0, 0, 0, 0x1f1f22);
     vu_bar(vx, 223, vw, 7, 48, 1, 0, 0, 0x1f1f22);
     static const int marks[] = { -40, -30, -20, -12, -6, -3, 0 };
@@ -434,8 +443,8 @@ static void draw_casete(const UiState *s) {
     /* vumetros de LEDs a los lados de la cinta */
     vu_bar(28, 40, 16, 168, 16, 0, 1, 1, 0x2a2522);
     vu_bar(436, 40, 16, 168, 16, 1, 1, 1, 0x2a2522);
-    txt(b8, "L", 36, 212, C_GREY, 0, 2);
-    txt(b8, "R", 444, 212, C_GREY, 0, 2);
+    txt(f10, "L", 36, 211, C_GREY, 0, 2);
+    txt(f10, "R", 444, 211, C_GREY, 0, 2);
     bottom_hints(252, C_BG, 0, C_GREY);
 }
 
@@ -490,10 +499,9 @@ static void draw_vinilo(const UiState *s) {
         if (s->bits) snprintf(f, sizeof f, "%s · %d bit · %s", s->fmt, s->bits, k);
         else snprintf(f, sizeof f, "%s · %d kbps · %s", s->fmt, s->kbps, k);
         txt(f9, f, x, 126, ACCENT, w, 0);
-        vu_bar(x + 12, 36, w - 12, 4, 32, 0, 0, 0, 0x1f1f22);
-        vu_bar(x + 12, 44, w - 12, 4, 32, 1, 0, 0, 0x1f1f22);
-        txt(f8, "L", x, 30, DIM, 0, 0);
-        txt(f8, "R", x, 40, DIM, 0, 0);
+        /* arriba izquierdo, abajo derecho */
+        vu_bar(x, 34, w, 4, 32, 0, 0, 0, 0x1f1f22);
+        vu_bar(x, 42, w, 4, 32, 1, 0, 0, 0x1f1f22);
         progress(s, x, 154, w, CARDB, ACCENT, 0xffffff, GREY);
         transport(s, x + (w - 140) / 2, 200, TEXT, GREY, TEXT, BG);
     }
@@ -553,18 +561,18 @@ static void draw_library(const UiState *s) {
             ini[1 + l] = ' '; ini[2 + l] = 0;
             txt(b10, ini, 136, y + 6, LIGHT, 0, 2);
             snprintf(sub, sizeof sub, "%d %s", it->count, it->count == 1 ? "canción" : "canciones");
-            tw = W - 155 - 30; ic_chevron(W - 24, y + 15, GREY);
+            tw = W - 155 - 40; ic_chevron(W - 24, y + 15, GREY);
             break; }
         case IT_ALBUM: {
             rrect(125, y + 4, 22, 22, 3, CARD); rrect_o(125, y + 4, 22, 22, 3, CARDB);
             disc(136, y + 15, 8, 0x111113); disc(136, y + 15, 3, ACCENT);
             snprintf(sub, sizeof sub, "%s · %d %s", lib_artist(it->track), it->count, it->count == 1 ? "canción" : "canciones");
-            tw = W - 155 - 30; ic_chevron(W - 24, y + 15, GREY);
+            tw = W - 155 - 40; ic_chevron(W - 24, y + 15, GREY);
             break; }
         default: {
             ic_folder(125, y + 5, 0xe5c07b);
             snprintf(sub, sizeof sub, "%d %s", it->count, it->count == 1 ? "canción" : "canciones");
-            tw = W - 155 - 30; ic_chevron(W - 24, y + 15, GREY);
+            tw = W - 155 - 40; ic_chevron(W - 24, y + 15, GREY);
             break; }
         }
         txt(b10, it->label, tx, y + 1, tc, tw, 0);
@@ -680,15 +688,12 @@ static void draw_eq(const UiState *s) {
         txt(sel ? b9 : f9, v, cx, top + hgt + 10, sel ? TEXT : GREY, 0, 2);
         txt(sel ? b9 : f9, lab[b], cx, top + hgt + 25, sel ? ACCENT : DIM, 0, 2);
     }
-    int x = X + 14, y = Y + PH - 20;
-    x = hint(x, y, B_LEFTRIGHT, NULL, "Banda", DIM);
-    x = hint(x, y, B_UPDOWN, NULL, "Nivel", DIM);
-    x = hint(x, y, B_TEXT, "L/R", "Preajuste", DIM);
-    hint(x, y, B_CIRCLE, NULL, "Cerrar", DIM);
+    txt(f9, "Al mover un nivel se guarda como \"Personal\"", W / 2, Y + PH - 20, DIM, 0, 2);
 }
 void ui_draw(const UiState *s, unsigned frame) {
     g_frame = frame;
     vu_update(s);
+    g_eq_shown = s->screen == SCREEN_PLAYING && s->eq_open;
     if (s->screen == SCREEN_LIBRARY) draw_library(s);
     else {
         if (s->style == STYLE_CASETE) draw_casete(s);

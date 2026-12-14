@@ -15,8 +15,9 @@ extern const int eq_npresets;                /* el ultimo es "Personal" */
 
 /* cambia las ganancias (dB, -12..12); se aplican en el siguiente bloque */
 void dsp_set_eq(const int *db);
-/* procesa 'frames' cuadros estereo en su sitio; rate = frecuencia del bloque */
-void dsp_process(short *buf, int frames, int rate);
+/* procesa 'frames' cuadros estereo en su sitio; rate = frecuencia del bloque;
+ * meter = 0 no mide el vumetro (pantalla en reposo) */
+void dsp_process(short *buf, int frames, int rate, int meter);
 /* nueva cancion: borra la memoria de los filtros */
 void dsp_reset(void);
 
