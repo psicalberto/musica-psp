@@ -81,8 +81,10 @@ static int fill(void) {
     return sceMp3NotifyAddStreamData(h, r) < 0 ? -1 : r;
 }
 /* (re)abre el Media Engine con el audio desde el byte 'from' */
+static int me_fill;
+static long long got;   /* muestras entregadas desde el principio (para el registro) */   /* bytes del primer relleno (para el registro) */
 static int me_start(int from) {
-    if (h >= 0) { sceMp3ReleaseMp3Handle(h); h = -1; }
+    if (h >= 0) { sceMp3ReleaseMp3Handle(h); h = -1; sceKernelDelayThread(1000); }
     SceMp3InitArg a;
     memset(&a, 0, sizeof a);
     a.mp3StreamStart = from;
@@ -92,18 +94,25 @@ static int me_start(int from) {
     h = sceMp3ReserveMp3Handle(&a);
     if (h < 0) return h;
     eof = 0; tail = 0; remf = 0;
-    fill();
+    me_fill = fill();
     int r = sceMp3Init(h);
     if (r < 0) return r;
     sceMp3SetLoopNum(h, 0);
     return 0;
 }
 /* decodifica el primer cuadro tras (re)abrir y lo deja listo para mp3_read: confirma que el salto sirvio */
+static int prime_tries;
 static int prime(void) {
-    if (sceMp3CheckStreamDataNeeded(h) > 0) fill();
-    short *b;
-    int n = sceMp3Decode(h, &b);
-    if (n > 0) { rem = b; remf = n / (2 * mch); }
+    /* en mitad del archivo el primer cuadro puede depender de los anteriores ("bit reservoir")
+       y salir vacio o con error: se insiste unas cuantas veces antes de darlo por perdido */
+    int n = 0;
+    for (prime_tries = 1; prime_tries <= 8; prime_tries++) {
+        if (sceMp3CheckStreamDataNeeded(h) > 0) fill();
+        short *b;
+        n = sceMp3Decode(h, &b);
+        if (n > 0) { rem = b; remf = n / (2 * mch); got += remf; return n; }
+        if (n == (int)0x80671402) return n;   /* fin de los datos */
+    }
     return n;
 }
 static int nlog = 0;   /* registro de saltos en log.txt (diagnostico en la consola real), con tope */
@@ -120,6 +129,7 @@ static int mp3_open(const char *path, int *rate, int *chans, int *kbps) {
     s_end = sceIoLseek32(fd, 0, PSP_SEEK_END);
     read_xing();
     if (me_start(s_start) < 0) { mp3_close(); return -1; }
+    got = 0;
     *rate = mrate = sceMp3GetSamplingRate(h);
     *chans = mch = sceMp3GetMp3ChannelNum(h);
     *kbps = kbps0 = sceMp3GetBitRate(h);
@@ -132,24 +142,27 @@ static int mp3_open(const char *path, int *rate, int *chans, int *kbps) {
     return 0;
 }
 static int mp3_read(short *out, int frames) {
-    int w = 0, errs = 0;
+    int w = 0, errs = 0, last = 0;
     while (w < frames) {
         if (remf == 0) {
             if (sceMp3CheckStreamDataNeeded(h) > 0 && fill() < 0) break;
             if (eof && ++tail > 200) break;           /* tras el final del archivo: solo lo que quedaba en el buffer */
             short *b;
             int n = sceMp3Decode(h, &b);
+            last = n;
             if (n == (int)0x80671402) break;          /* fin de los datos */
-            /* un cuadro roto suelto no termina la cancion: se salta */
-            if (n < 0 && ++errs <= 8) continue;
+            /* un cuadro roto o vacio suelto no termina la cancion: se salta */
+            if (n <= 0 && !eof && ++errs <= 8) continue;
             if (n <= 0) break;
             errs = 0;
-            rem = b; remf = n / (2 * mch);
+            rem = b; remf = n / (2 * mch); got += remf;
         }
         int k = remf < frames - w ? remf : frames - w;
         to_stereo(out + 2 * w, rem, k, mch);
         rem += k * mch; remf -= k; w += k;
     }
+    if (w < frames && !eof && last != (int)0x80671402 && mrate > 0 && got / mrate + 3 < dec_len)
+        SLOG("mp3 fin anticipado: n=%08x errs=%d (dur %d)", last, errs, dec_len);
     return w;
 }
 /* salto: se calcula el byte (tabla Xing si es VBR, si no por tasa fija), se busca
@@ -172,19 +185,20 @@ static int mp3_seek(int sec) {
     if (pos < 0) { SLOG("mp3 salto %d s: sin cuadro valido", sec); return -1; }
     /* plan A: volver a abrir el Media Engine desde ese byte */
     int r = me_start(pos), p = r < 0 ? 0 : prime();
-    SLOG("mp3 salto %d s (dur %d, kbps %d, xing %d): byte %d de %d, abrir=%08x, cuadro=%08x",
-         sec, dec_len, kbps0, x_frames, pos, s_end, r, p);
-    if (r >= 0 && p > 0) return 0;
+    SLOG("mp3 salto %d s (dur %d, kbps %d, xing %d): byte %d de %d, relleno %d, abrir=%08x, cuadro=%08x en %d intentos",
+         sec, dec_len, kbps0, x_frames, pos, s_end, me_fill, r, p, prime_tries);
+    if (r >= 0 && p > 0) { got = (long long)sec * mrate; return 0; }
     /* plan B: abrir desde el principio y saltar por numero de cuadro */
     unsigned fr = (unsigned)((long long)sec * mrate / spf);
     r = me_start(s_start);
     int rr = r < 0 ? r : sceMp3ResetPlayPositionByFrame(h, fr);
     p = (r < 0 || rr < 0) ? 0 : prime();
     SLOG("mp3 salto %d s plan B: abrir=%08x, cuadro %u reset=%08x, cuadro=%08x", sec, r, fr, rr, p);
-    if (r >= 0 && rr >= 0 && p > 0) return 0;
+    if (r >= 0 && rr >= 0 && p > 0) { got = (long long)sec * mrate; return 0; }
     /* no se pudo: la cancion sigue desde el principio en vez de cortarse */
     r = me_start(s_start);
     SLOG("mp3 salto %d s fallo: vuelta al inicio=%08x", sec, r);
+    got = 0;
     return r >= 0 ? -2 : -1;
 }
 const Decoder dec_mp3 = { "MP3", 222, mp3_open, mp3_read, mp3_close, mp3_seek };
