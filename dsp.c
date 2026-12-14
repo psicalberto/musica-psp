@@ -30,7 +30,8 @@ typedef struct { float b0, b1, b2, a1, a2; } Coef;
 typedef struct { float x1, x2, y1, y2; } State;
 static Coef coef[EQ_BANDS];
 static State st[EQ_BANDS][2];
-static int active[EQ_BANDS], nactive, was_active[EQ_BANDS];
+static int active[EQ_BANDS], nactive, was_active[EQ_BANDS], fresh[EQ_BANDS], fading[EQ_BANDS];
+static float last_in[2][2];   /* dos ultimas muestras de entrada por canal (x1, x2) */
 static float pre = 1.0f, pre_old = 1.0f;     /* atenuacion previa (se cambia poco a poco) */
 static unsigned used_ver = 0;
 static int used_rate = 0;
@@ -45,7 +46,7 @@ void dsp_set_eq(const int *db) {
     }
     g_ver++;
 }
-void dsp_reset(void) { memset(st, 0, sizeof st); }
+void dsp_reset(void) { memset(st, 0, sizeof st); memset(last_in, 0, sizeof last_in); }
 
 /* formulas de Robert Bristow-Johnson ("Audio EQ Cookbook") */
 static void design(int b, int gain, int rate) {
@@ -79,9 +80,14 @@ static void update(int rate) {
     nactive = 0;
     for (int b = 0; b < EQ_BANDS; b++) {
         if (db[b] > maxdb) maxdb = db[b];
-        if (db[b] != 0) {
+        fading[b] = 0;
+        if (db[b] == 0 && was_active[b]) {
+            /* banda que se apaga: un bloque mas con su filtro viejo, fundiendo hacia la senal sin filtrar */
+            fading[b] = 1;
+            active[nactive++] = b;
+        } else if (db[b] != 0) {
             design(b, db[b], rate);
-            if (!was_active[b]) memset(st[b], 0, sizeof st[b]);   /* banda nueva: sin memoria vieja */
+            if (!was_active[b]) fresh[b] = 1;   /* banda nueva: se inicia como si ya estuviera sonando */
             active[nactive++] = b;
         }
         was_active[b] = db[b] != 0;
@@ -107,22 +113,53 @@ void dsp_process(short *buf, int frames, int rate, int meter) {
         float g = pre_old, dg = (pre - pre_old) / frames;
         for (int i = 0; i < frames; i++, g += dg) { wb[0][i] = buf[2 * i] * g; wb[1][i] = buf[2 * i + 1] * g; }
         pre_old = pre;
+        /* una banda recien activada era transparente: su memoria es la senal que
+           le llegaba (la de la banda anterior o la entrada), asi no hay chasquido */
+        for (int c = 0; c < 2; c++) {
+            float p1 = last_in[c][0], p2 = last_in[c][1];
+            for (int k = 0; k < nactive; k++) {
+                State *s = &st[active[k]][c];
+                if (fresh[active[k]]) { s->x1 = s->y1 = p1; s->x2 = s->y2 = p2; }
+                p1 = s->y1; p2 = s->y2;
+            }
+        }
+        for (int k = 0; k < nactive; k++) fresh[active[k]] = 0;
+        if (frames >= 2)
+            for (int c = 0; c < 2; c++) { last_in[c][0] = wb[c][frames - 1]; last_in[c][1] = wb[c][frames - 2]; }
         /* banda a banda, con coeficientes y estado en registros */
         for (int k = 0; k < nactive; k++) {
             const Coef q = coef[active[k]];
+            const int fade = fading[active[k]];
+            const float dt = 1.0f / frames;
             for (int c = 0; c < 2; c++) {
                 State s = st[active[k]][c];
                 float *w = wb[c];
-                for (int i = 0; i < frames; i++) {
-                    float x = w[i];
-                    float y = q.b0 * x + q.b1 * s.x1 + q.b2 * s.x2 - q.a1 * s.y1 - q.a2 * s.y2;
-                    s.x2 = s.x1; s.x1 = x; s.y2 = s.y1; s.y1 = y + 1e-20f;   /* sin subnormales */
-                    w[i] = y;
+                if (!fade) {
+                    for (int i = 0; i < frames; i++) {
+                        float x = w[i];
+                        float y = q.b0 * x + q.b1 * s.x1 + q.b2 * s.x2 - q.a1 * s.y1 - q.a2 * s.y2;
+                        s.x2 = s.x1; s.x1 = x; s.y2 = s.y1; s.y1 = y + 1e-20f;   /* sin subnormales */
+                        w[i] = y;
+                    }
+                } else {                        /* banda que se apaga: de filtrada a sin filtrar */
+                    float t = dt;
+                    for (int i = 0; i < frames; i++, t += dt) {
+                        float x = w[i];
+                        float y = q.b0 * x + q.b1 * s.x1 + q.b2 * s.x2 - q.a1 * s.y1 - q.a2 * s.y2;
+                        s.x2 = s.x1; s.x1 = x; s.y2 = s.y1; s.y1 = y + 1e-20f;
+                        w[i] = y + (x - y) * t;
+                    }
                 }
                 st[active[k]][c] = s;
             }
         }
         for (int i = 0; i < frames; i++) { buf[2 * i] = (short)soft(wb[0][i]); buf[2 * i + 1] = (short)soft(wb[1][i]); }
+        int n = 0;                              /* las bandas ya fundidas salen de la lista */
+        for (int k = 0; k < nactive; k++)
+            if (fading[active[k]]) fading[active[k]] = 0; else active[n++] = active[k];
+        nactive = n;
+    } else if (frames >= 2) {
+        for (int c = 0; c < 2; c++) { last_in[c][0] = buf[2 * (frames - 1) + c]; last_in[c][1] = buf[2 * (frames - 2) + c]; }
     }
     if (!meter) { dsp_rms[0] = dsp_rms[1] = dsp_peak[0] = dsp_peak[1] = 0; return; }
     /* vumetro */

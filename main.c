@@ -1,4 +1,4 @@
-/* Musica PSP v0.6.1 - reproductor de musica para PSP con interfaz grafica
+/* Musica PSP v0.7 - reproductor de musica para PSP con interfaz grafica
  * MP3 (Media Engine o mpg123), OGG Vorbis y FLAC; estilos Hi-Fi, casete y vinilo. */
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
@@ -34,7 +34,7 @@ static void shot(const char *name) {
 }
 #endif
 
-PSP_MODULE_INFO("MusicaPSP", 0, 0, 6);
+PSP_MODULE_INFO("MusicaPSP", 0, 0, 7);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(16384); /* fija: dejar memoria libre para ARK-4, codecs e hilos */
 
@@ -47,6 +47,8 @@ static int ntracks = 0;
 static volatile int g_running = 1;
 static volatile int g_req = -1, g_stop = 0, g_cur = -1, g_paused = 0, g_shuffle = 0;
 static volatile int g_hold = 0;   /* interruptor HOLD: pantalla en reposo */
+static volatile int g_seek = -1;  /* salto pedido (segundo desde el principio) */
+static int g_req_pos = 0, g_req_paused = 0;   /* con g_req: empezar en ese segundo / en pausa */
 /* volumen: siempre al maximo; se regula con los botones de volumen de la PSP */
 static const int g_vol = PSP_AUDIO_VOLUME_MAX;
 /* cola de reproduccion: g_queue es el orden en que suena (barajado si hay
@@ -93,13 +95,15 @@ static int cb_thread(SceSize a, void *p) {
     return 0;
 }
 
-/* ---------- ajustes guardados (estilo y ecualizador) ---------- */
+/* ---------- ajustes guardados (estilo, ecualizador y donde se quedo) ---------- */
 static char g_cfgpath[300];
 static int cfg_style = STYLE_HIFI, cfg_preset = 0, cfg_personal[EQ_BANDS];
+static char cfg_track[PATH_LEN];   /* cancion que sonaba (ruta) */
+static int cfg_sec = 0;            /* y por que segundo iba */
 static void load_settings(void) {
     SceUID f = sceIoOpen(g_cfgpath, PSP_O_RDONLY, 0);
     if (f < 0) return;
-    char b[256];
+    char b[768];
     int n = sceIoRead(f, b, sizeof b - 1);
     sceIoClose(f);
     if (n <= 0) return;
@@ -111,15 +115,24 @@ static void load_settings(void) {
         l += 9;
         for (int i = 0; i < EQ_BANDS && *l; i++) { cfg_personal[i] = atoi(l); while (*l && *l != ',' && *l != '\n') l++; if (*l == ',') l++; }
     }
+    if ((l = strstr(b, "cancion="))) {
+        l += 8;
+        int k = 0;
+        while (l[k] && l[k] != '\n' && k < PATH_LEN - 1) { cfg_track[k] = l[k]; k++; }
+        cfg_track[k] = 0;
+    }
+    if ((l = strstr(b, "segundo="))) cfg_sec = atoi(l + 8);
+    if (cfg_sec < 0) cfg_sec = 0;
     if (cfg_style < 0 || cfg_style >= STYLE_COUNT) cfg_style = STYLE_HIFI;
     if (cfg_preset < 0 || cfg_preset >= eq_npresets) cfg_preset = 0;
     for (int i = 0; i < EQ_BANDS; i++)
         if (cfg_personal[i] < -EQ_MAX_DB || cfg_personal[i] > EQ_MAX_DB) cfg_personal[i] = 0;
 }
 static void save_settings(void) {
-    char b[256];
-    int n = snprintf(b, sizeof b, "estilo=%d\npreajuste=%d\npersonal=%d,%d,%d,%d,%d\n", cfg_style, cfg_preset,
-                     cfg_personal[0], cfg_personal[1], cfg_personal[2], cfg_personal[3], cfg_personal[4]);
+    char b[768];
+    int n = snprintf(b, sizeof b, "estilo=%d\npreajuste=%d\npersonal=%d,%d,%d,%d,%d\ncancion=%s\nsegundo=%d\n", cfg_style, cfg_preset,
+                     cfg_personal[0], cfg_personal[1], cfg_personal[2], cfg_personal[3], cfg_personal[4], cfg_track, cfg_sec);
+    if (n >= (int)sizeof b) n = sizeof b - 1;
     SceUID f = sceIoOpen(g_cfgpath, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
     if (f >= 0) { sceIoWrite(f, b, n); sceIoClose(f); }
 }
@@ -171,7 +184,7 @@ static volatile unsigned p_dec_max = 0, p_gap_max = 0, p_late = 0, p_blocks = 0;
 #endif
 static void set_cpu(int mhz) { scePowerSetClockFrequency(mhz, mhz, mhz / 2); }
 
-static int play_track(int i) {
+static int play_track(int i, int start, int start_paused) {
     const Decoder *d = pick(tracks[i]);
     int rate = 0, ch = 0, kbps = 0;
     if (!d) return 1;
@@ -194,8 +207,18 @@ static int play_track(int i) {
         g_rate = rate; g_chans = ch; g_kbps = kbps; g_fmt = d->name;
         g_len = dec_len; g_bits = dec_bits; g_srate = dec_src_rate;
         g_cur = i; g_pos = 0;
+        /* continuar donde se quedo */
+        if (start > 0 && d->seek && (dec_len <= 0 || start < dec_len - 1) && d->seek(start) == 0) {
+            played = (long)start * rate; g_pos = start;
+        }
+        if (start_paused) g_paused = 1;
         while (g_running) {
             if (g_req >= 0 || g_stop) { result = 0; break; }
+            if (g_seek >= 0) {   /* avance/retroceso con ◄► (tambien en pausa) */
+                int t = g_seek; g_seek = -1;
+                if (dec_len > 0 && t >= dec_len) { result = 1; break; }   /* pasado el final: siguiente */
+                if (d->seek && d->seek(t) == 0) { played = (long)t * rate; g_pos = t; dsp_reset(); }
+            }
             if (g_paused) { sceKernelDelayThread(20000); continue; }
 #ifdef PERF
             unsigned t0 = sceKernelGetSystemTimeLow();
@@ -268,11 +291,11 @@ static int q_step(int dir, int wrap) {
 static int audio_thread(SceSize a, void *p) {
     while (g_running) {
         QLOCK();
-        int r = g_req;
-        if (r >= 0) { g_req = -1; g_paused = 0; }
+        int r = g_req, rpos = g_req_pos, rpau = g_req_paused;
+        if (r >= 0) { g_req = -1; g_paused = 0; g_req_pos = g_req_paused = 0; g_seek = -1; }
         QUNLOCK();
         if (r >= 0) {
-            int fin = play_track(r);
+            int fin = play_track(r, rpos, rpau);
             QLOCK();
             if (fin && g_running && g_req < 0 && !g_stop) {
                 int nx = q_step(+1, 0);
@@ -307,7 +330,7 @@ int main(int argc, char *argv[]) {
     snprintf(g_cfgpath, sizeof g_cfgpath, "%s/ajustes.txt", appdir);
     load_settings();
     sceIoRemove(g_logpath);
-    logmsg("Musica PSP v0.6.1 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
+    logmsg("Musica PSP v0.7 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
     logmsg("carpeta=%s memoria libre=%d KB", appdir, (int)(sceKernelTotalFreeMemSize() / 1024));
 
     SDL_SetMainReady();
@@ -350,6 +373,21 @@ int main(int argc, char *argv[]) {
     srand(sceKernelGetSystemTimeLow());
     for (int i = 0; i < ntracks; i++) qtmp[i] = i;
     q_set(qtmp, ntracks, 0);
+    /* continuar donde se quedo: la cola es su carpeta, y empieza en pausa */
+    int resume = -1;
+    for (int i = 0; cfg_track[0] && i < ntracks; i++) if (!strcmp(tracks[i], cfg_track)) { resume = i; break; }
+    if (resume >= 0) {
+        const char *sl = strrchr(tracks[resume], '/');
+        int dl = sl ? (int)(sl - tracks[resume]) : 0, q = 0, qp = 0;
+        for (int i = 0; i < ntracks; i++)
+            if (!strncmp(tracks[i], tracks[resume], dl) && tracks[i][dl] == '/' && !strchr(tracks[i] + dl + 1, '/')) {
+                if (i == resume) qp = q;
+                qtmp[q++] = i;
+            }
+        q_set(qtmp, q, qp);
+        g_req_pos = cfg_sec; g_req_paused = 1; g_req = resume;
+        logmsg("continuar: %s en %d s", cfg_track, cfg_sec);
+    }
 
     int err = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
     if (err >= 0 || err == 0x80020139) err = sceUtilityLoadModule(PSP_MODULE_AV_MP3);
@@ -363,7 +401,7 @@ int main(int argc, char *argv[]) {
     UiState st;
     memset(&st, 0, sizeof st);
     st.tracks = tracks; st.ntracks = ntracks; st.cur = -1;
-    st.screen = SCREEN_LIBRARY; st.style = cfg_style;
+    st.screen = resume >= 0 ? SCREEN_PLAYING : SCREEN_LIBRARY; st.style = cfg_style;
     st.eq_preset = cfg_preset;
     preset_gains(cfg_preset, st.eq_db);
     dsp_set_eq(st.eq_db);
@@ -389,13 +427,14 @@ int main(int argc, char *argv[]) {
                 ui_message("Pantalla en reposo", "HOLD activado: la música sigue sonando");
                 SDL_RenderPresent(ren);
                 was_hold = 1;
+                if (g_cur >= 0) { snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = g_pos; save_settings(); }
             }
             old = now;
             sceKernelDelayThread(100000);
             continue;
         }
         was_hold = 0;
-        const unsigned rep = PSP_CTRL_UP | PSP_CTRL_DOWN;
+        const unsigned rep = PSP_CTRL_UP | PSP_CTRL_DOWN | PSP_CTRL_LEFT | PSP_CTRL_RIGHT;
         if (now & rep) { if (++hold > 20 && hold % 4 == 0) pr |= now & rep; } else hold = 0;
         old = now;
 
@@ -493,6 +532,10 @@ int main(int argc, char *argv[]) {
             if (pr & (PSP_CTRL_CIRCLE | PSP_CTRL_SELECT | PSP_CTRL_CROSS)) st.eq_open = 0;
         } else {
             if (pr & PSP_CTRL_SELECT) { st.eq_open = 1; st.eq_band = 0; }
+            if ((pr & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) && g_cur >= 0) {
+                int t = g_pos + (pr & PSP_CTRL_RIGHT ? 10 : -10);
+                g_seek = t < 0 ? 0 : t;
+            }
             if (pr & PSP_CTRL_CIRCLE && g_cur >= 0) g_paused = !g_paused;
             if (pr & (PSP_CTRL_CROSS | PSP_CTRL_RTRIGGER | PSP_CTRL_LTRIGGER)) {
                 QLOCK();
@@ -512,6 +555,13 @@ int main(int argc, char *argv[]) {
         st.cur = g_cur; st.paused = g_paused; st.shuffle = g_shuffle;
         for (int c = 0; c < 2; c++) { st.vu_rms[c] = dsp_rms[c]; st.vu_peak[c] = dsp_peak[c]; }
         if (dirty > 0 && --dirty == 0) save_settings();
+        /* recordar la cancion y el segundo: al cambiar, cada 30 s y al pausar */
+        static int sv_cur = -2, sv_pos = -100;
+        if (g_cur >= 0 && (g_cur != sv_cur || g_pos - sv_pos >= 30 || g_pos < sv_pos || (g_paused && g_pos != sv_pos))) {
+            sv_cur = g_cur; sv_pos = g_pos;
+            snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = g_pos;
+            save_settings();
+        }
         st.pos = g_pos; st.len = g_len; st.fmt = (const char *)g_fmt;
         st.kbps = g_kbps; st.rate = g_rate; st.src_rate = g_srate; st.bits = g_bits; st.chans = g_chans;
         if (frame % 120 == 0) st.battery = scePowerIsBatteryExist() ? scePowerGetBatteryLifePercent() : -1;
@@ -548,7 +598,8 @@ int main(int argc, char *argv[]) {
         }
 #endif
     }
-    if (dirty > 0) save_settings();
+    if (g_cur >= 0) { snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = g_pos; }
+    save_settings();
     g_stop = 1;
     sceKernelWaitThreadEnd(at, NULL);
     sceMp3TermResource();

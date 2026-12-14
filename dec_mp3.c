@@ -8,7 +8,7 @@
 static unsigned char mp3Buf[16 * 1024] __attribute__((aligned(64)));
 static unsigned char pcmBuf[16 * (1152 / 2)] __attribute__((aligned(64)));
 static SceUID fd = -1;
-static int h = -1, mch = 2, remf = 0;
+static int h = -1, mch = 2, remf = 0, mrate = 44100;
 static short *rem;
 
 static int id3_size(SceUID f) {
@@ -45,7 +45,7 @@ static int mp3_open(const char *path, int *rate, int *chans, int *kbps) {
     fill();
     if (sceMp3Init(h) < 0) { mp3_close(); return -1; }
     sceMp3SetLoopNum(h, 0);
-    *rate = sceMp3GetSamplingRate(h);
+    *rate = mrate = sceMp3GetSamplingRate(h);
     *chans = mch = sceMp3GetMp3ChannelNum(h);
     *kbps = sceMp3GetBitRate(h);
     if (*kbps > 0) dec_len = (int)((long long)(a.mp3StreamEnd - a.mp3StreamStart) * 8 / (*kbps * 1000));
@@ -53,13 +53,16 @@ static int mp3_open(const char *path, int *rate, int *chans, int *kbps) {
     return 0;
 }
 static int mp3_read(short *out, int frames) {
-    int w = 0;
+    int w = 0, errs = 0;
     while (w < frames) {
         if (remf == 0) {
             if (sceMp3CheckStreamDataNeeded(h) > 0 && fill() < 0) break;
             short *b;
             int n = sceMp3Decode(h, &b);
+            /* un cuadro roto (p. ej. justo tras un salto) no termina la cancion: se salta */
+            if (n < 0 && ++errs <= 8) continue;
             if (n <= 0) break;
+            errs = 0;
             rem = b; remf = n / (2 * mch);
         }
         int k = remf < frames - w ? remf : frames - w;
@@ -68,4 +71,11 @@ static int mp3_read(short *out, int frames) {
     }
     return w;
 }
-const Decoder dec_mp3 = { "MP3", 222, mp3_open, mp3_read, mp3_close };
+/* el Media Engine salta por cuadros MP3: 1152 muestras (MPEG-1) o 576 (MPEG-2/2.5) */
+static int mp3_seek(int sec) {
+    int spf = sceMp3GetMPEGVersion(h) == 3 ? 1152 : 576;   /* 3 = MPEG-1 */
+    if (sceMp3ResetPlayPositionByFrame(h, (SceUInt32)((long long)sec * mrate / spf)) < 0) return -1;
+    remf = 0;
+    return 0;
+}
+const Decoder dec_mp3 = { "MP3", 222, mp3_open, mp3_read, mp3_close, mp3_seek };

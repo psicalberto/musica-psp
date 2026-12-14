@@ -38,4 +38,5 @@ static int ogg_read(short *out, int frames) {
     return w;
 }
 static void ogg_close(void) { if (open_ok) ov_clear(&vf); open_ok = 0; }
-const Decoder dec_ogg = { "OGG", 222, ogg_open, ogg_read, ogg_close };
+static int ogg_seek(int sec) { return open_ok && ov_time_seek(&vf, (double)sec) == 0 ? 0 : -1; }
+const Decoder dec_ogg = { "OGG", 222, ogg_open, ogg_read, ogg_close, ogg_seek };

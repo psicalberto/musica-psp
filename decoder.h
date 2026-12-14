@@ -10,6 +10,8 @@ typedef struct {
     /* llena 'frames' cuadros estereo intercalados; devuelve los escritos (menos = fin) */
     int (*read)(short *out, int frames);
     void (*close)(void);
+    /* salta al segundo 'sec' desde el principio; 0 si pudo */
+    int (*seek)(int sec);
 } Decoder;
 
 extern const Decoder dec_mp3, dec_mp3sw, dec_ogg, dec_flac;

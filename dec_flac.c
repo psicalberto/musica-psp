@@ -75,4 +75,12 @@ static int flac_read(short *out, int frames) {
     memmove(fifo, fifo + 2 * k, fcount * 4);
     return k;
 }
-const Decoder dec_flac = { "FLAC", 222, flac_open, flac_read, flac_close };
+static int flac_seek(int sec) {
+    FLAC__uint64 s = (FLAC__uint64)sec * (decim ? srate * 2 : srate);
+    if (total > 0 && s >= total) return -1;
+    fcount = 0;   /* lo decodificado antes ya no vale; el salto escribe el cuadro nuevo */
+    if (FLAC__stream_decoder_seek_absolute(dec, s)) return 0;
+    if (FLAC__stream_decoder_get_state(dec) == FLAC__STREAM_DECODER_SEEK_ERROR) FLAC__stream_decoder_flush(dec);
+    return -1;
+}
+const Decoder dec_flac = { "FLAC", 222, flac_open, flac_read, flac_close, flac_seek };

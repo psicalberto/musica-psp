@@ -1,10 +1,12 @@
 /* MP3 por software (libmpg123): plan B para lo que el Media Engine rechaza
  * (por ejemplo MP3 a 22/24/16 kHz). */
+#include <stdio.h>
 #include <mpg123.h>
 #include "decoder.h"
 
 static mpg123_handle *mh = NULL;
 static int sch = 2, inited = 0;
+static long srate = 44100;
 static short tmp[2048 * 2];
 
 static void sw_close(void) {
@@ -23,7 +25,7 @@ static int sw_open(const char *path, int *rate, int *chans, int *kbps) {
     mpg123_format(mh, r, ch, MPG123_ENC_SIGNED_16);
     struct mpg123_frameinfo fi;
     *kbps = mpg123_info(mh, &fi) == MPG123_OK ? fi.bitrate : 0;
-    *rate = r;
+    *rate = srate = r;
     off_t n = mpg123_length(mh);
     if (n > 0 && r > 0) dec_len = (int)(n / r);
     *chans = sch = ch;
@@ -43,4 +45,5 @@ static int sw_read(short *out, int frames) {
     }
     return w;
 }
-const Decoder dec_mp3sw = { "MP3", 222, sw_open, sw_read, sw_close };
+static int sw_seek(int sec) { return mpg123_seek(mh, (off_t)sec * srate, SEEK_SET) < 0 ? -1 : 0; }
+const Decoder dec_mp3sw = { "MP3", 222, sw_open, sw_read, sw_close, sw_seek };
