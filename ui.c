@@ -36,6 +36,9 @@
 #define C_TAPE  0x4a2e1c
 #define C_BLUE  0x2f6f8f
 #define C_GREY  0xa89f92
+/* tocadiscos: fondo gris para que el disco negro destaque en la pantalla de la PSP */
+#define V_BG    0x3a3a40
+#define V_LINE  0x4a4a51
 
 static SDL_Renderer *R;
 static TTF_Font *f8, *f9, *f10, *f12, *b8, *b9, *b10, *b20, *hw13, *hw19;
@@ -450,13 +453,14 @@ static void draw_casete(const UiState *s) {
 
 /* ---------- estilo vinilo ---------- */
 static void draw_vinilo(const UiState *s) {
-    clear(BG);
-    topbar(s, "Tocadiscos", BG, GREY, TEXT, LINE);
+    clear(V_BG);
+    topbar(s, "Tocadiscos", V_BG, LIGHT, TEXT, V_LINE);
     int playing = s->cur >= 0;
     char t[128], ar[96], al[96];
     if (playing) tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
     int cx = 128, cy = 138, R0 = 104;
     /* plato */
+    disc(cx, cy, R0 + 8, 0x26262a);   /* borde del plato */
     disc(cx, cy, R0 + 6, 0x1a1a1d);
     disc(cx, cy, R0, 0x0e0e10);
     for (int r = R0 - 6; r > 42; r -= 5) ring(cx, cy, r, (r / 5) % 2 ? 0x1b1b1f : 0x141417);
@@ -490,22 +494,22 @@ static void draw_vinilo(const UiState *s) {
     thickLineRGBA(R, ex, ey, ex + (int)(cosf(pa) * 12), ey + (int)(sinf(pa) * 12), 7, RGB(0x8e8e96));
     /* datos */
     int x = 262, w = W - x - 16;
-    if (!playing) { txt(b10, "Nada sonando", x, 100, GREY, w, 0); txt(f9, s->qlen > 0 ? "X: reproducir" : "START: biblioteca", x, 118, GREY, w, 0); if (s->qlen > 0) txt(f9, "START: biblioteca", x, 134, GREY, w, 0); }
+    if (!playing) { txt(b10, "Nada sonando", x, 100, LIGHT, w, 0); txt(f9, s->qlen > 0 ? "X: reproducir" : "START: biblioteca", x, 118, LIGHT, w, 0); if (s->qlen > 0) txt(f9, "START: biblioteca", x, 134, LIGHT, w, 0); }
     else {
         txt(b20, t, x, 58, 0xffffff, w, 0);
         txt(f12, ar, x, 88, LIGHT, w, 0);
-        txt(f10, al, x, 106, GREY, w, 0);
+        txt(f10, al, x, 106, LIGHT, w, 0);
         char k[16], f[64]; fmt_khz(k, sizeof k, s->src_rate ? s->src_rate : s->rate);
         if (s->bits) snprintf(f, sizeof f, "%s · %d bit · %s", s->fmt, s->bits, k);
         else snprintf(f, sizeof f, "%s · %d kbps · %s", s->fmt, s->kbps, k);
         txt(f9, f, x, 126, ACCENT, w, 0);
         /* arriba izquierdo, abajo derecho */
-        vu_bar(x, 34, w, 4, 32, 0, 0, 0, 0x1f1f22);
-        vu_bar(x, 42, w, 4, 32, 1, 0, 0, 0x1f1f22);
-        progress(s, x, 154, w, CARDB, ACCENT, 0xffffff, GREY);
-        transport(s, x + (w - 140) / 2, 200, TEXT, GREY, TEXT, BG);
+        vu_bar(x, 34, w, 4, 32, 0, 0, 0, 0x2a2a2f);
+        vu_bar(x, 42, w, 4, 32, 1, 0, 0, 0x2a2a2f);
+        progress(s, x, 154, w, 0x232327, ACCENT, 0xffffff, LIGHT);
+        transport(s, x + (w - 140) / 2, 200, TEXT, LIGHT, TEXT, V_BG);
     }
-    bottom_hints(252, BG, LINE, DIM);
+    bottom_hints(252, V_BG, V_LINE, LIGHT);
 }
 
 /* ---------- biblioteca ---------- */
