@@ -18,7 +18,9 @@ typedef struct {
     char key2[96];        /* artista del album */
 } LibPos;
 
-void lib_init(char (*tracks)[256], int n);
+int lib_init(char (*tracks)[256], int n);   /* -1 si falta memoria */
+/* carpeta (relativa a MUSIC) en la que se entra desde un elemento IT_FOLDER */
+int lib_folder_key(const LibPos *p, int track, char *out, int n);
 const char *lib_title(int t);
 const char *lib_artist(int t);
 const char *lib_album(int t);

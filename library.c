@@ -10,7 +10,7 @@
 static char (*g_tracks)[256];
 static int g_n;
 static char (*g_title)[TXT], (*g_artist)[TXT], (*g_album)[TXT];
-static int *g_idx;
+static int *g_by_artist, *g_by_album;   /* ordenados una sola vez en lib_init */
 
 static const char *rel_path(const char *path) {
     const char *m = strstr(path, "/MUSIC/");
@@ -35,11 +35,19 @@ static void track_info(const char *path, char *title, char *artist, char *album)
     if (d2[0]) { snprintf(artist, TXT, "%s", d1); snprintf(album, TXT, "%s", d2); }
     else { snprintf(artist, TXT, "Artista desconocido"); snprintf(album, TXT, "%s", d1); }
 }
-void lib_init(char (*tracks)[256], int n) {
+static int by_artist(const void *a, const void *b);
+static int by_album(const void *a, const void *b);
+int lib_init(char (*tracks)[256], int n) {
     g_tracks = tracks; g_n = n;
-    g_title = malloc((n ? n : 1) * TXT); g_artist = malloc((n ? n : 1) * TXT);
-    g_album = malloc((n ? n : 1) * TXT); g_idx = malloc((n ? n : 1) * sizeof(int));
+    int m = n ? n : 1;
+    g_title = malloc(m * TXT); g_artist = malloc(m * TXT); g_album = malloc(m * TXT);
+    g_by_artist = malloc(m * sizeof(int)); g_by_album = malloc(m * sizeof(int));
+    if (!g_title || !g_artist || !g_album || !g_by_artist || !g_by_album) return -1;
     for (int i = 0; i < n; i++) track_info(tracks[i], g_title[i], g_artist[i], g_album[i]);
+    for (int i = 0; i < n; i++) g_by_artist[i] = g_by_album[i] = i;
+    qsort(g_by_artist, n, sizeof(int), by_artist);
+    qsort(g_by_album, n, sizeof(int), by_album);
+    return 0;
 }
 const char *lib_title(int t) { return t >= 0 && t < g_n ? g_title[t] : ""; }
 const char *lib_artist(int t) { return t >= 0 && t < g_n ? g_artist[t] : ""; }
@@ -56,10 +64,35 @@ static int by_album(const void *a, const void *b) {
     if (!c) c = strcasecmp(g_artist[x], g_artist[y]);
     return c ? c : x - y;
 }
+/* si un recorte dejo una letra UTF-8 a medias al final, quitarla */
+static void utf8_trim(char *s) {
+    size_t n = strlen(s);
+    if (!n || !(s[n - 1] & 0x80)) return;
+    size_t i = n - 1;
+    while (i > 0 && (s[i] & 0xC0) == 0x80) i--;
+    unsigned char c = (unsigned char)s[i];
+    size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (n - i < need) s[i] = 0;
+}
+/* tramo de carpeta de la cancion t justo debajo de la carpeta key (longitud kl) */
+static const char *folder_seg(int t, size_t kl, int *len) {
+    const char *rel = rel_path(g_tracks[t]) + (kl ? kl + 1 : 0);
+    const char *sl = strchr(rel, '/');
+    *len = sl ? (int)(sl - rel) : 0;
+    return rel;
+}
+int lib_folder_key(const LibPos *p, int t, char *out, int n) {
+    size_t kl = strlen(p->key);
+    int len;
+    const char *seg = folder_seg(t, kl, &len);
+    const char *rel = rel_path(g_tracks[t]);
+    return snprintf(out, n, "%.*s", (int)(seg - rel) + len, rel) >= n ? -1 : 0;
+}
 static void add(LibItem *out, int *k, int max, int type, int track, const char *label) {
     if (*k >= max) return;
     out[*k].type = type; out[*k].track = track; out[*k].count = 1;
     snprintf(out[*k].label, sizeof out[*k].label, "%s", label);
+    utf8_trim(out[*k].label);
     (*k)++;
 }
 
@@ -73,10 +106,8 @@ int lib_build(const LibPos *p, LibItem *out, int max, char *crumb, int crumbn) {
     case VIEW_ARTISTS:
         if (p->level == 0) {
             snprintf(crumb, crumbn, "Artistas");
-            for (int i = 0; i < g_n; i++) g_idx[i] = i;
-            qsort(g_idx, g_n, sizeof(int), by_artist);
             for (int j = 0; j < g_n; j++) {
-                int t = g_idx[j];
+                int t = g_by_artist[j];
                 if (k > 0 && !strcmp(g_artist[out[k - 1].track], g_artist[t])) out[k - 1].count++;
                 else add(out, &k, max, IT_ARTIST, t, g_artist[t]);
             }
@@ -88,10 +119,8 @@ int lib_build(const LibPos *p, LibItem *out, int max, char *crumb, int crumbn) {
     case VIEW_ALBUMS:
         if (p->level == 0) {
             snprintf(crumb, crumbn, "Álbumes");
-            for (int i = 0; i < g_n; i++) g_idx[i] = i;
-            qsort(g_idx, g_n, sizeof(int), by_album);
             for (int j = 0; j < g_n; j++) {
-                int t = g_idx[j];
+                int t = g_by_album[j];
                 if (k > 0 && !strcmp(g_album[out[k - 1].track], g_album[t]) && !strcmp(g_artist[out[k - 1].track], g_artist[t])) out[k - 1].count++;
                 else add(out, &k, max, IT_ALBUM, t, g_album[t][0] ? g_album[t] : "(sin álbum)");
             }
@@ -111,11 +140,17 @@ int lib_build(const LibPos *p, LibItem *out, int max, char *crumb, int crumbn) {
                 if (kl) { if (strncmp(rel, p->key, kl) != 0 || rel[kl] != '/') continue; rel += kl + 1; }
                 const char *sl = strchr(rel, '/');
                 if (pass == 0 && sl) {
-                    char seg[TXT];
-                    snprintf(seg, sizeof seg, "%.*s", (int)(sl - rel), rel);
-                    int found = 0;
-                    for (int j = 0; j < k; j++) if (out[j].type == IT_FOLDER && !strcmp(out[j].label, seg)) { out[j].count++; found = 1; break; }
-                    if (!found) add(out, &k, max, IT_FOLDER, i, seg);
+                    /* se compara el nombre completo (la etiqueta puede ir recortada) */
+                    int len = (int)(sl - rel), found = 0;
+                    for (int j = 0; j < k; j++) {
+                        int ol; const char *os = folder_seg(out[j].track, kl, &ol);
+                        if (ol == len && !strncmp(os, rel, len)) { out[j].count++; found = 1; break; }
+                    }
+                    if (!found) {
+                        char seg[TXT];
+                        snprintf(seg, sizeof seg, "%.*s", len, rel);
+                        add(out, &k, max, IT_FOLDER, i, seg);
+                    }
                 } else if (pass == 1 && !sl) add(out, &k, max, IT_TRACK, i, g_title[i]);
             }
         break;

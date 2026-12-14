@@ -1,4 +1,4 @@
-/* Musica PSP v0.3 - reproductor de musica para PSP con interfaz grafica
+/* Musica PSP v0.5.1 - reproductor de musica para PSP con interfaz grafica
  * MP3 (Media Engine o mpg123), OGG Vorbis y FLAC; estilos Hi-Fi, casete y vinilo. */
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
@@ -47,9 +47,14 @@ static volatile int g_running = 1;
 static volatile int g_req = -1, g_stop = 0, g_cur = -1, g_paused = 0, g_shuffle = 0;
 /* volumen: siempre al maximo; se regula con los botones de volumen de la PSP */
 static const int g_vol = PSP_AUDIO_VOLUME_MAX;
-/* cola de reproduccion: indices de canciones */
-static int *g_queue;
+/* cola de reproduccion: g_queue es el orden en que suena (barajado si hay
+ * aleatorio) y g_qorig el orden de la lista. La protege g_qlock, porque la
+ * tocan el hilo de audio (al acabar una cancion) y el bucle de botones. */
+static int *g_queue, *g_qorig;
 static volatile int g_qlen = 0, g_qpos = 0;
+static SceUID g_qlock = -1;
+#define QLOCK()   sceKernelWaitSema(g_qlock, 1, NULL)
+#define QUNLOCK() sceKernelSignalSema(g_qlock, 1)
 static volatile int g_pos = 0, g_len = 0, g_rate = 0, g_kbps = 0, g_chans = 0, g_bits = 0, g_srate = 0;
 static volatile const char *g_fmt = "";
 int dec_len, dec_bits, dec_src_rate;
@@ -95,6 +100,7 @@ static const Decoder *pick(const char *p) {
     if (!strcasecmp(e, ".flac")) return &dec_flac;
     return NULL;
 }
+static SDL_Renderer *g_ren;
 static void scan(const char *dir, int depth) {
     if (depth > 5 || ntracks >= MAX_TRACKS) return;
     SceUID d = sceIoDopen(dir);
@@ -106,7 +112,13 @@ static void scan(const char *dir, int depth) {
             char p[PATH_LEN];
             snprintf(p, sizeof p, "%s/%s", dir, e.d_name);
             if (FIO_S_ISDIR(e.d_stat.st_mode)) scan(p, depth + 1);
-            else if (pick(e.d_name)) strcpy(tracks[ntracks++], p);
+            else if (pick(e.d_name)) {
+                strcpy(tracks[ntracks++], p);
+                if (ntracks % 25 == 0) {
+                    char b[48]; snprintf(b, sizeof b, "%d encontradas", ntracks);
+                    ui_message("Buscando canciones…", b); SDL_RenderPresent(g_ren);
+                }
+            }
         }
         memset(&e, 0, sizeof e);
     }
@@ -172,11 +184,39 @@ static int play_track(int i) {
     d->close();
     return result;
 }
-/* avanza en la cola (dir +1 / -1) y devuelve la cancion; -1 si la cola esta vacia */
-static int q_step(int dir) {
+/* ---------- cola (llamar con g_qlock tomado) ---------- */
+/* baraja la cola (Fisher-Yates) dejando 'first' al principio */
+static void q_shuffle(int first) {
+    int n = g_qlen;
+    for (int i = 0; i < n; i++) g_queue[i] = g_qorig[i];
+    for (int i = 0; i < n; i++) if (g_queue[i] == first) { g_queue[i] = g_queue[0]; g_queue[0] = first; break; }
+    for (int i = n - 1; i > 1; i--) { int j = 1 + rand() % i; int t = g_queue[i]; g_queue[i] = g_queue[j]; g_queue[j] = t; }
+    g_qpos = 0;
+}
+/* vuelve al orden de la lista, manteniendo la cancion actual */
+static void q_unshuffle(int cur) {
+    int n = g_qlen;
+    g_qpos = 0;
+    for (int i = 0; i < n; i++) { g_queue[i] = g_qorig[i]; if (g_qorig[i] == cur) g_qpos = i; }
+}
+/* nueva cola con la lista 'list'; empieza en list[start] */
+static void q_set(const int *list, int n, int start) {
+    for (int i = 0; i < n; i++) g_qorig[i] = list[i];
+    g_qlen = n;
+    if (g_shuffle) q_shuffle(list[start]);
+    else { for (int i = 0; i < n; i++) g_queue[i] = list[i]; g_qpos = start; }
+}
+/* avanza en la cola (dir +1 / -1). wrap: al pasar del final vuelve al principio
+ * (botones L/R); si no, devuelve -1 en el final (fin de la lista). */
+static int q_step(int dir, int wrap) {
     int n = g_qlen;
     if (n <= 0) return -1;
-    int p = (g_shuffle && dir > 0 && n > 1) ? rand() % n : (g_qpos + dir + n) % n;
+    int p = g_qpos + dir;
+    if (p < 0 || p >= n) {
+        if (!wrap) return -1;
+        if (g_shuffle && p >= n) q_shuffle(g_queue[n - 1]), p = 1 % n;   /* nueva vuelta barajada */
+        else p = (p + n) % n;
+    }
     g_qpos = p;
     return g_queue[p];
 }
@@ -186,10 +226,18 @@ static int audio_thread(SceSize a, void *p) {
         if (r >= 0) {
             g_req = -1; g_paused = 0;
             int fin = play_track(r);
-            if (fin && g_running && g_req < 0 && !g_stop) g_req = q_step(+1);
+            QLOCK();
+            if (fin && g_running && g_req < 0 && !g_stop) {
+                int nx = q_step(+1, 0);
+                if (nx >= 0) g_req = nx;
+                else g_qpos = 0;          /* fin de la lista: se para; X la empieza otra vez */
+            }
+            QUNLOCK();
         } else sceKernelDelayThread(20000);
+        QLOCK();
         if (g_stop) { g_stop = 0; g_req = -1; }
         if (g_req < 0) g_cur = -1;
+        QUNLOCK();
     }
     return 0;
 }
@@ -210,7 +258,7 @@ int main(int argc, char *argv[]) {
 
     snprintf(g_logpath, sizeof g_logpath, "%s/log.txt", appdir);
     sceIoRemove(g_logpath);
-    logmsg("Musica PSP v0.5 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
+    logmsg("Musica PSP v0.5.1 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
     logmsg("carpeta=%s memoria libre=%d KB", appdir, (int)(sceKernelTotalFreeMemSize() / 1024));
 
     SDL_SetMainReady();
@@ -233,20 +281,26 @@ int main(int argc, char *argv[]) {
     }
     logmsg("fuentes ok");
 
+    g_ren = ren;
+    ui_message("Buscando canciones…", ""); SDL_RenderPresent(ren);
     tracks = malloc(MAX_TRACKS * PATH_LEN);
+    if (!tracks) fatal("Sin memoria para la lista de canciones", NULL);
     logmsg("buscando canciones...");
     scan("ms0:/MUSIC", 0);
     scan("ef0:/MUSIC", 0); /* memoria interna de la PSP Go */
-    if (!tracks) fatal("Sin memoria para la lista de canciones", NULL);
     qsort(tracks, ntracks, PATH_LEN, cmp);
     logmsg("canciones encontradas: %d", ntracks);
-    lib_init(tracks, ntracks);
+    if (lib_init(tracks, ntracks) < 0) fatal("Sin memoria para la biblioteca", NULL);
     g_queue = malloc((ntracks ? ntracks : 1) * sizeof(int));
+    g_qorig = malloc((ntracks ? ntracks : 1) * sizeof(int));
+    int *qtmp = malloc((ntracks ? ntracks : 1) * sizeof(int));
     LibItem *items = malloc(MAX_TRACKS * sizeof(LibItem));
-    if (!g_queue || !items) fatal("Sin memoria para la biblioteca", NULL);
-    for (int i = 0; i < ntracks; i++) g_queue[i] = i;
-    g_qlen = ntracks;
+    if (!g_queue || !g_qorig || !qtmp || !items) fatal("Sin memoria para la biblioteca", NULL);
+    g_qlock = sceKernelCreateSema("cola", 0, 1, 1, NULL);
+    if (g_qlock < 0) fatal("No se pudo crear el semaforo de la cola", NULL);
     srand(sceKernelGetSystemTimeLow());
+    for (int i = 0; i < ntracks; i++) qtmp[i] = i;
+    q_set(qtmp, ntracks, 0);
 
     int err = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
     if (err >= 0 || err == 0x80020139) err = sceUtilityLoadModule(PSP_MODULE_AV_MP3);
@@ -281,7 +335,15 @@ int main(int argc, char *argv[]) {
 
         if (pr & PSP_CTRL_START) st.screen = st.screen == SCREEN_LIBRARY ? SCREEN_PLAYING : SCREEN_LIBRARY;
         if (pr & PSP_CTRL_SQUARE) g_stop = 1;
-        if (pr & PSP_CTRL_TRIANGLE) g_shuffle = !g_shuffle;
+        if (pr & PSP_CTRL_TRIANGLE) {
+            QLOCK();
+            int cur = g_qlen > 0 ? g_queue[g_qpos] : -1;
+            g_shuffle = !g_shuffle;
+            if (g_qlen > 0) { if (g_shuffle) q_shuffle(cur); else q_unshuffle(cur); }
+            QUNLOCK();
+        }
+        /* SELECT: pausa desde la biblioteca (en "Ahora suena" cambia el estilo) */
+        if (st.screen == SCREEN_LIBRARY && (pr & PSP_CTRL_SELECT) && g_cur >= 0) g_paused = !g_paused;
 
         if (st.screen == SCREEN_LIBRARY) {
             int rebuild = 0;
@@ -305,18 +367,18 @@ int main(int argc, char *argv[]) {
                     if (it->type == IT_TRACK) {
                         /* la cola son las canciones de esta lista */
                         int q = 0, qp = 0;
-                        g_qlen = 0;
-                        for (int i = 0; i < nitems; i++)
-                            if (items[i].type == IT_TRACK) { if (i == st.sel) qp = q; g_queue[q++] = items[i].track; }
-                        g_qpos = qp; g_qlen = q;
+                        for (int i = 0; i < nitems && q < ntracks; i++)
+                            if (items[i].type == IT_TRACK) { if (i == st.sel) qp = q; qtmp[q++] = items[i].track; }
+                        QLOCK();
+                        q_set(qtmp, q, qp);
                         g_req = it->track;
+                        QUNLOCK();
                         st.screen = SCREEN_PLAYING;
                     } else if (depth < 16) {
                         back_sel[depth] = st.sel; back_top[depth] = st.top; depth++;
                         if (it->type == IT_FOLDER) {
                             char k[256];
-                            snprintf(k, sizeof k, "%s%s%s", pos.key, pos.key[0] ? "/" : "", it->label);
-                            snprintf(pos.key, sizeof pos.key, "%s", k);
+                            if (lib_folder_key(&pos, it->track, k, sizeof k) == 0) snprintf(pos.key, sizeof pos.key, "%s", k);
                         } else {
                             pos.level = 1;
                             snprintf(pos.key, sizeof pos.key, "%s", it->type == IT_ARTIST ? lib_artist(it->track) : lib_album(it->track));
@@ -344,9 +406,13 @@ int main(int argc, char *argv[]) {
             if (st.top > st.sel) st.top = st.sel;
         } else {
             if (pr & PSP_CTRL_CIRCLE && g_cur >= 0) g_paused = !g_paused;
-            if (pr & PSP_CTRL_CROSS && g_cur < 0 && g_qlen > 0) g_req = g_queue[g_qpos];
-            if (pr & PSP_CTRL_RTRIGGER && g_cur >= 0) g_req = q_step(+1);
-            if (pr & PSP_CTRL_LTRIGGER && g_cur >= 0) g_req = q_step(-1);
+            if (pr & (PSP_CTRL_CROSS | PSP_CTRL_RTRIGGER | PSP_CTRL_LTRIGGER)) {
+                QLOCK();
+                if (pr & PSP_CTRL_CROSS && g_cur < 0 && g_qlen > 0) g_req = g_queue[g_qpos];
+                if (pr & PSP_CTRL_RTRIGGER && g_cur >= 0) g_req = q_step(+1, 1);
+                if (pr & PSP_CTRL_LTRIGGER && g_cur >= 0) g_req = q_step(-1, 1);
+                QUNLOCK();
+            }
             if (pr & PSP_CTRL_SELECT || pr & PSP_CTRL_DOWN) st.style = (st.style + 1) % STYLE_COUNT;
             if (pr & PSP_CTRL_UP) st.style = (st.style + STYLE_COUNT - 1) % STYLE_COUNT;
         }

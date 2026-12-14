@@ -58,15 +58,32 @@ static SDL_Texture *text_tex(TTF_Font *f, const char *s, Uint32 col, int *w, int
     if (victim->t) SDL_DestroyTexture(victim->t);
     victim->t = NULL;
     SDL_Color sc = { (Uint8)(col >> 16), (Uint8)(col >> 8), (Uint8)col, 255 };
+    /* la PSP no admite texturas de mas de 512 px: recortar por letras enteras y poner "…" */
+    int tw, th;
+    if (buf[0] && TTF_SizeUTF8(f, buf, &tw, &th) == 0 && tw > 500) {
+        size_t n = strlen(buf);
+        while (n > 0) {
+            do n--; while (n > 0 && (buf[n] & 0xC0) == 0x80);   /* quitar una letra UTF-8 entera */
+            if (n > sizeof buf - 4) continue;
+            memcpy(buf + n, "…", 4);
+            if (TTF_SizeUTF8(f, buf, &tw, &th) == 0 && tw <= 500) break;
+        }
+    }
     SDL_Surface *sf = TTF_RenderUTF8_Blended(f, buf[0] ? buf : " ", sc);
     if (!sf) return NULL;
-    if (sf->w > 512) { SDL_FreeSurface(sf); /* demasiado ancho: recortar */
-        buf[strlen(buf) * 512 / (sf->w + 1)] = 0;
-        sf = TTF_RenderUTF8_Blended(f, buf, sc);
-        if (!sf) return NULL; }
-    victim->t = SDL_CreateTextureFromSurface(R, sf);
+    /* ancho multiplo de 16: las texturas estrechas o de ancho raro salian corruptas en la PSP */
+    int pw = (sf->w + 15) & ~15;
+    SDL_Surface *ps = SDL_CreateRGBSurfaceWithFormat(0, pw, sf->h, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (ps) {
+        SDL_FillRect(ps, NULL, 0);
+        SDL_SetSurfaceBlendMode(sf, SDL_BLENDMODE_NONE);
+        SDL_BlitSurface(sf, NULL, ps, NULL);
+        victim->t = SDL_CreateTextureFromSurface(R, ps);
+        SDL_FreeSurface(ps);
+    } else victim->t = SDL_CreateTextureFromSurface(R, sf);
     victim->w = sf->w; victim->h = sf->h;
     SDL_FreeSurface(sf);
+    if (!victim->t) return NULL;
     victim->f = f; victim->col = col; victim->used = g_frame;
     snprintf(victim->s, sizeof victim->s, "%s", s);
     *w = victim->w; *h = victim->h;
@@ -79,8 +96,8 @@ static int txt(TTF_Font *f, const char *s, int x, int y, Uint32 col, int maxw, i
     if (!t) return 0;
     if (maxw <= 0 || w <= maxw) {
         int dx = align == 1 ? x - w : align == 2 ? x - w / 2 : x;
-        SDL_Rect d = { dx, y, w, h };
-        SDL_RenderCopy(R, t, NULL, &d);
+        SDL_Rect src = { 0, 0, w, h }, d = { dx, y, w, h };
+        SDL_RenderCopy(R, t, &src, &d);
         return w;
     }
     int extra = w - maxw, cyc = extra + 150, p = (g_frame / 2) % cyc;
@@ -176,9 +193,9 @@ static void topbar(const UiState *s, const char *left, Uint32 bg, Uint32 fg, Uin
     ic_battery(rx - 22, 7, s->battery, fg);
     if (s->shuffle) ic_shuffle(rx - 40, 11, ACCENT);
 }
-static void nothing_playing(Uint32 fg) {
+static void nothing_playing(const UiState *s, Uint32 fg) {
     txt(b10, "Nada sonando", W / 2, 110, fg, 0, 2);
-    txt(f9, "Pulsa START para ir a la biblioteca", W / 2, 128, fg, 0, 2);
+    txt(f9, s->qlen > 0 ? "X: reproducir la lista  ·  START: biblioteca" : "Pulsa START para ir a la biblioteca", W / 2, 128, fg, 0, 2);
 }
 
 /* ---------- estilo Hi-Fi ---------- */
@@ -249,7 +266,7 @@ static void bottom_hints(int y, Uint32 bg, Uint32 line, Uint32 c) {
 static void draw_hifi(const UiState *s) {
     clear(BG);
     topbar(s, "Ahora suena", BG, GREY, TEXT, LINE);
-    if (s->cur < 0) { nothing_playing(GREY); bottom_hints(252, BG, LINE, DIM); return; }
+    if (s->cur < 0) { nothing_playing(s, GREY); bottom_hints(252, BG, LINE, DIM); return; }
     char t[128], ar[96], al[96];
     tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
     cover_art(18, 36, 165, al[0] ? al : t);
@@ -397,7 +414,7 @@ static void draw_vinilo(const UiState *s) {
     thickLineRGBA(R, ex, ey, ex + (int)(cosf(pa) * 12), ey + (int)(sinf(pa) * 12), 7, RGB(0x8e8e96));
     /* datos */
     int x = 262, w = W - x - 16;
-    if (!playing) { txt(b10, "Nada sonando", x, 100, GREY, w, 0); txt(f9, "START: biblioteca", x, 118, GREY, w, 0); }
+    if (!playing) { txt(b10, "Nada sonando", x, 100, GREY, w, 0); txt(f9, s->qlen > 0 ? "X: reproducir" : "START: biblioteca", x, 118, GREY, w, 0); if (s->qlen > 0) txt(f9, "START: biblioteca", x, 134, GREY, w, 0); }
     else {
         txt(b20, t, x, 58, 0xffffff, w, 0);
         txt(f12, ar, x, 88, LIGHT, w, 0);
@@ -431,7 +448,7 @@ static void draw_library(const UiState *s) {
         txt(on ? b10 : f10, menu[i], 16, y + 4, on ? 0xffffff : GREY, 0, 0);
     }
     char cnt[32]; snprintf(cnt, sizeof cnt, "%d canciones", s->ntracks);
-    txt(f8, cnt, 16, 205, DIM, 0, 0);
+    txt(f9, cnt, 16, 204, DIM, 0, 0);
     /* lista */
     if (s->nitems == 0) txt(f10, s->ntracks ? "Carpeta vacía" : "No hay canciones en MUSIC", 290, 110, GREY, 0, 2);
     for (int r = 0; r < LIB_ROWS; r++) {
@@ -480,7 +497,7 @@ static void draw_library(const UiState *s) {
             break; }
         }
         txt(b10, it->label, tx, y + 1, tc, tw, 0);
-        txt(f8, sub, tx, y + 16, GREY, tw, 0);
+        txt(f9, sub, tx, y + 15, GREY, tw, 0);
     }
     /* barra de reproduccion mini */
     rect(0, 224, W, 28, 0x121214);
@@ -489,19 +506,20 @@ static void draw_library(const UiState *s) {
         rrect(14, 229, 18, 18, 3, fmt_color(s->tracks[s->cur]));
         if (s->paused) ic_pause(23, 238, 8, 0x140a02); else ic_play(23, 238, 8, 0x140a02);
         int x = 40 + txt(b9, lib_title(s->cur), 40, 231, TEXT, 150, 0) + 8;
-        x += txt(f8, lib_artist(s->cur), x, 232, GREY, 90, 0) + 10;
+        x += txt(f9, lib_artist(s->cur), x, 231, GREY, 90, 0) + 10;
         float p = s->len > 0 ? (float)s->pos / s->len : 0; if (p > 1) p = 1;
         int bw = W - 60 - x;
         if (bw > 20) { rrect(x, 237, bw, 2, 1, CARDB); rrect(x, 237, (int)(bw * p) + 1, 2, 1, ACCENT); }
         char a[16]; fmt_time(a, sizeof a, s->pos);
-        txt(f8, a, W - 14, 231, GREY, 0, 1);
-    } else txt(f8, "Elige una canción y pulsa X", 14, 232, GREY, 0, 0);
+        txt(f9, a, W - 14, 230, GREY, 0, 1);
+    } else txt(f9, "Elige una canción y pulsa X", 14, 231, GREY, 0, 0);
     /* ayuda segun donde este el cursor */
     int x = 10, y = 256;
     if (s->menu_focus) {
         x = hint(x, y, B_UPDOWN, NULL, "Elegir vista", DIM);
         x = hint(x, y, B_LEFTRIGHT, NULL, "Ir a la lista", DIM);
         x = hint(x, y, B_TRI, NULL, "Aleatorio", DIM);
+        x = hint(x, y, B_TEXT, "SELECT", "Pausa", DIM);
         hint(x, y, B_TEXT, "START", "Ahora suena", DIM);
     } else {
         int track = s->nitems > 0 && s->items[s->sel].type == IT_TRACK;
@@ -554,6 +572,14 @@ int ui_init(SDL_Renderer *r, const char *dir) {
     if (!hw19) hw19 = open_mem(1, 16);
     if (!hw13 || !hw19) return -6;
     return 0;
+}
+/* pantalla de aviso (p. ej. mientras se buscan las canciones) */
+void ui_message(const char *title, const char *sub) {
+    g_frame++;
+    clear(BG);
+    disc(W / 2, 100, 26, 0x111113); ring(W / 2, 100, 20, CARDB); disc(W / 2, 100, 9, ACCENT); disc(W / 2, 100, 3, BG);
+    txt(b10, title, W / 2, 140, TEXT, 0, 2);
+    if (sub && sub[0]) txt(f9, sub, W / 2, 160, GREY, 0, 2);
 }
 void ui_draw(const UiState *s, unsigned frame) {
     g_frame = frame;

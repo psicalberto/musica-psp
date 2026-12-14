@@ -24,4 +24,5 @@ typedef struct {
 #define LIB_ROWS 6
 int ui_init(SDL_Renderer *r, const char *appdir);
 void ui_draw(const UiState *s, unsigned frame);
+void ui_message(const char *title, const char *sub);
 #endif
