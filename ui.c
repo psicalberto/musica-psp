@@ -490,21 +490,45 @@ static void draw_library(const UiState *s) {
     hint(x, y, B_TEXT, "START", "Ahora suena", DIM);
 }
 
+/* Cada fuente se lee UNA vez a memoria y todos sus tamanos salen de ahi.
+ * Abrir cada tamano desde archivo deja un descriptor abierto por fuente y en la
+ * PSP real el noveno falla ("not a regular file or pipe"). */
+static void *font_data[3];
+static int font_size[3];
+static void *read_file(const char *path, int *size) {
+    SDL_RWops *rw = SDL_RWFromFile(path, "rb");
+    if (!rw) return NULL;
+    Sint64 n = SDL_RWsize(rw);
+    void *buf = n > 0 ? SDL_malloc((size_t)n) : NULL;
+    if (buf && SDL_RWread(rw, buf, 1, (size_t)n) != (size_t)n) { SDL_free(buf); buf = NULL; }
+    SDL_RWclose(rw);
+    *size = (int)n;
+    return buf;
+}
+static TTF_Font *open_mem(int idx, int pt) {
+    if (!font_data[idx]) return NULL;
+    TTF_Font *f = TTF_OpenFontRW(SDL_RWFromConstMem(font_data[idx], font_size[idx]), 1, pt);
+    if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+    return f;
+}
 int ui_init(SDL_Renderer *r, const char *dir) {
     R = r;
     if (TTF_Init() < 0) return -1;
-    char p[256];
-#define LOAD(v, file, size) do { snprintf(p, sizeof p, "%s/fonts/%s", dir, file); v = TTF_OpenFont(p, size); if (!v) return -2; TTF_SetFontHinting(v, TTF_HINTING_LIGHT); } while (0)
-    LOAD(f8, "OpenSans-Regular.ttf", 10);
-    LOAD(f9, "OpenSans-Regular.ttf", 11);
-    LOAD(f10, "OpenSans-Regular.ttf", 11);
-    LOAD(f12, "OpenSans-Regular.ttf", 13);
-    LOAD(b8, "OpenSans-Bold.ttf", 10);
-    LOAD(b9, "OpenSans-Bold.ttf", 10);
-    LOAD(b10, "OpenSans-Bold.ttf", 12);
-    LOAD(b20, "OpenSans-Bold.ttf", 20);
-    LOAD(hw13, "Caveat.ttf", 14);
-    LOAD(hw19, "Caveat.ttf", 21);
+    static const char *files[3] = { "OpenSans-Regular.ttf", "OpenSans-Bold.ttf", "Caveat.ttf" };
+    for (int i = 0; i < 3; i++) {
+        char p[256];
+        snprintf(p, sizeof p, "%s/fonts/%s", dir, files[i]);
+        font_data[i] = read_file(p, &font_size[i]);
+        if (!font_data[i] && i < 2) return -2 - i;   /* Open Sans es imprescindible */
+    }
+    f8 = open_mem(0, 10); f9 = open_mem(0, 11); f10 = open_mem(0, 11); f12 = open_mem(0, 13);
+    b8 = open_mem(1, 10); b9 = open_mem(1, 10); b10 = open_mem(1, 12); b20 = open_mem(1, 20);
+    if (!f8 || !f9 || !f10 || !f12 || !b8 || !b9 || !b10 || !b20) return -5;
+    /* letra manuscrita del casete: si falla, Open Sans */
+    hw13 = open_mem(2, 14); hw19 = open_mem(2, 21);
+    if (!hw13) hw13 = open_mem(0, 12);
+    if (!hw19) hw19 = open_mem(1, 16);
+    if (!hw13 || !hw19) return -6;
     return 0;
 }
 void ui_draw(const UiState *s, unsigned frame) {
