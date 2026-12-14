@@ -2,8 +2,9 @@
  * Coste medido a mano: ~5 multiplicaciones y 4 sumas por muestra y banda activa;
  * 5 bandas x 2 canales x 1024 cuadros ~ 1,2 ms a 222 MHz (el bloque dura ~23 ms).
  * Las bandas a 0 dB no se calculan, y con todo a 0 el ecualizador no gasta nada.
- * Para no perder volumen se atenua solo la mitad de la mayor subida y un limitador
- * suave evita que los picos se recorten de golpe. */
+ * Para no perder volumen se atenua solo la mitad de la mayor subida (y el refuerzo de
+ * volumen la sube); un limitador por bloque baja la ganancia cuando el bloque se pasaria
+ * de -2,5 dBFS y la recupera despacio, y una curva suave recoge lo que quede. */
 #include <math.h>
 #include <string.h>
 #include "dsp.h"
@@ -34,6 +35,7 @@ static State st[EQ_BANDS][2];
 static int active[EQ_BANDS], nactive, was_active[EQ_BANDS], fresh[EQ_BANDS], fading[EQ_BANDS];
 static float last_in[2][2];   /* dos ultimas muestras de entrada por canal (x1, x2) */
 static float pre = 1.0f, pre_old = 1.0f;     /* atenuacion previa (se cambia poco a poco) */
+static float lim = 1.0f;                     /* ganancia del limitador (por bloque) */
 static unsigned used_ver = 0;
 static int used_rate = 0;
 static float wb[2][2048];                    /* bloque en coma flotante, por canal */
@@ -53,6 +55,7 @@ void dsp_set_boost(int db) {
     g_boost = db;
     g_ver++;
 }
+int dsp_busy(void) { return nactive > 0 || g_boost > 0; }
 void dsp_reset(void) { memset(st, 0, sizeof st); memset(last_in, 0, sizeof last_in); }
 
 /* formulas de Robert Bristow-Johnson ("Audio EQ Cookbook") */
@@ -116,7 +119,7 @@ void dsp_process(short *buf, int frames, int rate, int meter) {
     unsigned v = g_ver;
     if (v != used_ver || rate != used_rate) { used_ver = v; update(rate); }
     if (frames > 2048) frames = 2048;
-    if (nactive > 0 || pre_old != 1.0f) {
+    if (nactive > 0 || pre != 1.0f || pre_old != 1.0f || lim != 1.0f) {
         /* la atenuacion previa pasa de la vieja a la nueva a lo largo del bloque */
         float g = pre_old, dg = (pre - pre_old) / frames;
         for (int i = 0; i < frames; i++, g += dg) { wb[0][i] = buf[2 * i] * g; wb[1][i] = buf[2 * i + 1] * g; }
@@ -159,6 +162,30 @@ void dsp_process(short *buf, int frames, int rate, int meter) {
                     }
                 }
                 st[active[k]][c] = s;
+            }
+        }
+        /* limitador: el bloque entero esta en memoria, asi que su pico se conoce antes de
+           sonar. Si se pasaria del umbral, la ganancia baja ya (fundida en las primeras
+           64 muestras, la curva suave recoge ese tramo); si sobra margen, sube ~0,25 dB
+           por bloque (unos 11 dB/s). */
+        float pk = 0;
+        for (int i = 0; i < frames; i++) {
+            float a = wb[0][i] < 0 ? -wb[0][i] : wb[0][i], b = wb[1][i] < 0 ? -wb[1][i] : wb[1][i];
+            if (a > pk) pk = a;
+            if (b > pk) pk = b;
+        }
+        const float T = 24576.0f;
+        float want = lim * 1.029f;                       /* recuperar poco a poco... */
+        if (pk * want > T) want = T / pk;                /* ...sin pasarse del umbral en este bloque */
+        if (want > 1.0f) want = 1.0f;
+        float g0 = lim, g1 = want;
+        lim = want;
+        if (g0 != 1.0f || g1 != 1.0f) {
+            int nf = g1 < g0 ? (frames < 64 ? frames : 64) : frames;   /* bajar rapido, subir despacio */
+            float g = g0, dg = (g1 - g0) / nf;
+            for (int i = 0; i < frames; i++) {
+                if (i < nf) g += dg; else g = g1;
+                wb[0][i] *= g; wb[1][i] *= g;
             }
         }
         for (int i = 0; i < frames; i++) { buf[2 * i] = (short)soft(wb[0][i]); buf[2 * i + 1] = (short)soft(wb[1][i]); }

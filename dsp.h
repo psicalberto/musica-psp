@@ -18,6 +18,8 @@ void dsp_set_eq(const int *db);
 /* refuerzo de volumen en dB (0..BOOST_MAX_DB): sube todo y el limitador suave evita el recorte */
 #define BOOST_MAX_DB 12
 void dsp_set_boost(int db);
+/* 1 si el ecualizador o el refuerzo estan trabajando (mas CPU) */
+int dsp_busy(void);
 /* procesa 'frames' cuadros estereo en su sitio; rate = frecuencia del bloque;
  * meter = 0 no mide el vumetro (pantalla en reposo) */
 void dsp_process(short *buf, int frames, int rate, int meter);

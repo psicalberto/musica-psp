@@ -205,7 +205,11 @@ static void topbar(const UiState *s, const char *left, Uint32 bg, Uint32 fg, Uin
     int ex = rx - 30;
     if (s->shuffle) { ic_shuffle(rx - 40, 11, ACCENT); ex = rx - 56; }
     int eq = 0; for (int i = 0; i < EQ_BANDS; i++) eq |= s->eq_db[i];
-    if (eq) txt(b9, "EQ", ex, 5, ACCENT, 0, 1);
+    if (s->boost > 0) {   /* volumen reforzado: "+6" a la izquierda de EQ */
+        char v[8]; snprintf(v, sizeof v, "+%d", s->boost);
+        if (eq) { txt(b9, "EQ", ex, 5, ACCENT, 0, 1); ex -= txtw(b9, "EQ") + 6; }
+        txt(b9, v, ex, 5, ACCENT, 0, 1);
+    } else if (eq) txt(b9, "EQ", ex, 5, ACCENT, 0, 1);
 }
 static void nothing_playing(const UiState *s, Uint32 fg) {
     txt(b10, "Nada sonando", W / 2, 110, fg, 0, 2);

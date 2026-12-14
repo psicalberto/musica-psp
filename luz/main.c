@@ -10,17 +10,21 @@ PSP_NO_CREATE_MAIN_THREAD();
 
 static int brillo = -1, brillo_unk = 0;   /* brillo que habia antes de apagar */
 
+/* devuelve el brillo tal como se leyo (-1: la lectura no hizo nada; sirve en log.txt
+ * para saber si el firmware resolvio las funciones del driver de pantalla) */
 int luz_apagar(void) {
     int k1 = pspSdkSetK1(0);
+    static int leido = -1;
     if (brillo < 0) {
         int l = -1, u = 0;
         sceDisplayGetBrightness(&l, &u);
+        leido = l;
         brillo = l > 0 && l <= 100 ? l : 72;   /* si no se pudo leer, un brillo medio */
         brillo_unk = u;
     }
     sceDisplaySetBrightness(0, 0);
     pspSdkSetK1(k1);
-    return brillo;
+    return leido;
 }
 int luz_encender(void) {
     int k1 = pspSdkSetK1(0);

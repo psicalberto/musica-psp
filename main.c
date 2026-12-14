@@ -50,6 +50,7 @@ static volatile int g_hold = 0;   /* interruptor HOLD: pantalla en reposo */
 /* suspension: g_susp para el audio mientras la consola duerme (los archivos abiertos
  * dejan de valer); al despertar se vuelve a abrir la cancion en el mismo segundo */
 static volatile int g_susp = 0, g_woke = 0;
+static volatile unsigned g_pwr_flags = 0;   /* avisos de energia vistos (para log.txt) */
 static volatile int g_wake_track = -1, g_wake_pos = 0, g_wake_paused = 0;
 static int g_req_pos = 0, g_req_paused = 0;   /* con g_req: empezar en ese segundo / en pausa */
 /* volumen: siempre al maximo; se regula con los botones de volumen de la PSP */
@@ -94,7 +95,7 @@ static void fatal(const char *msg, const char *detail) {
  * permite); si no carga (emulador, otro firmware) la app sigue como antes. */
 int luz_apagar(void);
 int luz_encender(void);
-static int g_luz = 0, g_luz_off = 0;
+static int g_luz = 0, g_luz_off = 0, g_luz_resync = 0;
 static void luz_cargar(const char *appdir) {
     char p[300]; snprintf(p, sizeof p, "%s/luz.prx", appdir);
     SceIoStat stt;
@@ -110,19 +111,22 @@ static void luz(int on) {
     int r = on ? luz_encender() : luz_apagar();
     g_luz_off = !on;
     static int nl = 0;
-    if (nl++ < 6) logmsg("luz %s: 0x%08X", on ? "encendida" : "apagada", r);
+    if (nl++ < 6) logmsg(on ? "luz encendida (brillo restaurado %d)" : "luz apagada (brillo leido %d)", r);
 }
 
 /* ---------- salida con HOME ---------- */
 static int exit_cb(int a, int b, void *c) { g_running = 0; return 0; }
-static void save_now(void);
+/* el callback solo anota; escribir en la Memory Stick lo hace el bucle principal */
 static int power_cb(int unk, int flags, void *arg) {
-    if ((flags & (PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) && !g_susp) {
-        g_susp = 1;   /* antes de dormir: recordar la cancion y el segundo */
-        g_wake_track = g_cur; g_wake_pos = g_pos; g_wake_paused = g_paused;
-        save_now();
+    g_pwr_flags |= flags & (PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY |
+                            PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE);
+    if ((flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) && !g_susp) {
+        /* antes de dormir: recordar la cancion (o la que estaba pedida) y el segundo */
+        if (g_req >= 0) { g_wake_track = g_req; g_wake_pos = g_req_pos; g_wake_paused = g_req_paused; }
+        else { g_wake_track = g_cur; g_wake_pos = g_pos; g_wake_paused = g_paused; }
+        g_susp = 1;
     }
-    if (flags & PSP_POWER_CB_RESUME_COMPLETE) g_woke = 1;
+    if (flags & (PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE)) g_woke = 1;
     return 0;
 }
 static int cb_thread(SceSize a, void *p) {
@@ -180,12 +184,6 @@ static void save_settings(void) {
     if (n < CFG_REC) { memset(b + n, ' ', CFG_REC - 1 - n); b[CFG_REC - 1] = '\n'; n = CFG_REC; }
     SceUID f = sceIoOpen(g_cfgpath, PSP_O_WRONLY | PSP_O_CREAT, 0777);
     if (f >= 0) { sceIoWrite(f, b, n); sceIoClose(f); }
-}
-/* desde el callback de energia: guarda la cancion y el segundo de ese momento */
-static void save_now(void) {
-    int c = g_wake_track;
-    if (c >= 0 && c < ntracks) { snprintf(cfg_track, sizeof cfg_track, "%s", tracks[c]); cfg_sec = g_wake_pos; }
-    save_settings();
 }
 /* ganancias del preajuste elegido ("Personal" = las del usuario) */
 static void preset_gains(int p, int *db) {
@@ -272,7 +270,7 @@ static int play_track(int i, int start, int start_paused) {
             unsigned t0 = sceKernelGetSystemTimeLow();
 #endif
             /* con HOLD y MP3 por el Media Engine basta una CPU mas lenta (ahorra bateria) */
-            int want = (g_hold && d == &dec_mp3) ? 133 : d->cpu_mhz;
+            int want = (g_hold && d == &dec_mp3) ? (dsp_busy() ? 166 : 133) : d->cpu_mhz;   /* con EQ o refuerzo, margen */
             if (want != mhz) { set_cpu(want); mhz = want; }
             int n = d->read(outbuf[cur], BLOCK);
             if (n > 0) dsp_process(outbuf[cur], n, rate, !g_hold);   /* ecualizador y vumetro */
@@ -460,6 +458,7 @@ int main(int argc, char *argv[]) {
     st.boost = cfg_boost;
     dsp_set_boost(cfg_boost);
     unsigned t_woke = 0;
+    int susp_ticks = 0, susp_saved = 0;
     int dirty = 0, was_hold = 0;   /* dirty: fotogramas hasta guardar los ajustes */
     int sv_cur = -2, sv_pos = -100, sv_wait = 0;   /* ultima cancion/segundo guardados */
     LibPos pos;
@@ -477,21 +476,35 @@ int main(int argc, char *argv[]) {
         sceCtrlPeekBufferPositive(&pad, 1);
         unsigned now = pad.Buttons, pr = now & ~old;
         /* al despertar de la suspension: esperar a la Memory Stick y volver a abrir la cancion */
+        if (g_susp && !susp_saved) {   /* va a dormir: guardar donde iba, si el bucle alcanza a correr */
+            susp_saved = 1;
+            if (g_wake_track >= 0) { snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_wake_track]); cfg_sec = g_wake_pos; save_settings(); }
+        }
+        /* respaldo: si el aviso de despertar se perdio, el bucle sigue corriendo con g_susp
+           puesto (mientras duerme no corre); tras ~5 s se trata como despertar */
+        if (g_susp && !g_woke) { susp_ticks += g_hold ? 6 : 1; if (susp_ticks > 300) { g_woke = 1; logmsg("despertar sin aviso (respaldo)"); } }
         if (g_woke) {
-            if (!t_woke) { t_woke = sceKernelGetSystemTimeLow() | 1; g_luz_off = 0; logmsg("despertar: cancion %d en %d s", g_wake_track, g_wake_pos); }
-            else if (sceKernelGetSystemTimeLow() - t_woke > 1500000) {
+            if (!t_woke) {
+                t_woke = sceKernelGetSystemTimeLow() | 1;
+                if (g_luz) { g_luz_off = 1; g_luz_resync = 1; }   /* no se sabe como dejo la luz el sistema */
+                logmsg("despertar: avisos 0x%08X, cancion %d en %d s", g_pwr_flags, g_wake_track, g_wake_pos);
+            } else if (sceKernelGetSystemTimeLow() - t_woke > 1500000) {
                 QLOCK();
-                if (g_wake_track >= 0) { g_req_pos = g_wake_pos; g_req_paused = g_wake_paused; g_req = g_wake_track; }
-                g_susp = 0; g_woke = 0;
+                /* si mientras tanto se pidio otra cancion (L/R, X), se respeta */
+                if (g_wake_track >= 0 && g_req < 0 && (g_cur < 0 || g_cur == g_wake_track)) {
+                    g_req_pos = g_wake_pos; g_req_paused = g_wake_paused; g_req = g_wake_track;
+                }
+                g_susp = 0; g_woke = 0; g_pwr_flags = 0;
                 QUNLOCK();
-                t_woke = 0;
+                t_woke = 0; susp_ticks = 0; susp_saved = 0;
             }
         }
         /* HOLD: no se dibuja nada y se apaga la luz; la musica sigue y la CPU baja si se puede */
         g_hold = (now & PSP_CTRL_HOLD) != 0;
         if (g_hold) {
-            if (!was_hold || (g_luz && !g_luz_off && !g_woke)) {
+            if (!was_hold || (g_luz_resync && !g_woke)) {
                 if (!was_hold) { ui_message("Pantalla en reposo", "HOLD activado: la música sigue sonando"); SDL_RenderPresent(ren); }
+                if (g_luz_resync) { g_luz_off = 0; g_luz_resync = 0; }   /* tras despertar: volver a apagar */
                 luz(0);
             }
             if (!was_hold) {
@@ -508,7 +521,7 @@ int main(int argc, char *argv[]) {
             sceKernelDelayThread(100000);
             continue;
         }
-        if (was_hold) luz(1);
+        if (was_hold || g_luz_resync) { g_luz_resync = 0; luz(1); }
         was_hold = 0;
         const unsigned rep = PSP_CTRL_UP | PSP_CTRL_DOWN;
         if (now & rep) { if (++hold > 20 && hold % 4 == 0) pr |= now & rep; } else hold = 0;
