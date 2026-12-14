@@ -316,7 +316,6 @@ static void bottom_hints(int y, Uint32 bg, Uint32 line, Uint32 c) {
     }
     x = hint(x, y, B_CIRCLE, NULL, "Pausa", c);
     x = hint(x, y, B_TEXT, "L/R", "Pista", c);
-    x = hint(x, y, B_LEFTRIGHT, NULL, "10 s", c);
     x = hint(x, y, B_TRI, NULL, "Aleatorio", c);
     x = hint(x, y, B_UPDOWN, NULL, "Estilo", c);
     x = hint(x, y, B_TEXT, "SELECT", "EQ", c);
