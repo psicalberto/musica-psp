@@ -292,7 +292,7 @@ static void progress(const UiState *s, int x, int y, int w, Uint32 track, Uint32
     txt(f9, s->len > 0 ? b : "--:--", x + w, y + 8, tc, 0, 1);
 }
 static void transport(const UiState *s, int x, int cy, Uint32 fg, Uint32 dim, Uint32 btn, Uint32 btnfg) {
-    ic_shuffle(x + 12, cy, s->shuffle ? ACCENT : dim);
+    ic_shuffle(x + 12, cy, s->shuffle ? ACCENT : dim == LIGHT ? 0x9a9aa2 : dim);   /* apagado: que no parezca activo */
     ic_next(x + 48, cy, 13, fg, -1);
     disc(x + 88, cy, 18, btn);
     if (s->paused) ic_play(x + 88, cy, 13, btnfg); else ic_pause(x + 88, cy, 13, btnfg);
@@ -681,21 +681,29 @@ static void draw_eq(const UiState *s) {
     txt(b10, eq_presets[s->eq_preset].name, nx, Y + 9, ACCENT, 0, 0);
     glyph(nx - 8 - txtw(b8, "L") - 4, Y + 10, B_TEXT, "L", DIM);
     rect(X + 12, Y + 32, PW - 24, 1, LINE);
-    static const char *lab[EQ_BANDS] = { "60 Hz", "250 Hz", "1 kHz", "4 kHz", "12 kHz" };
+    static const char *lab[EQ_BANDS + 1] = { "60 Hz", "250 Hz", "1 kHz", "4 kHz", "12 kHz", "Volumen" };
     int top = Y + 52, hgt = 100, mid = top + hgt / 2;
-    for (int b = 0; b < EQ_BANDS; b++) {
-        int cx = X + 40 + b * (PW - 80) / (EQ_BANDS - 1), sel = b == s->eq_band;
-        if (sel) rrect(cx - 30, Y + 40, 60, 148, 6, SELBG);
-        int db = s->eq_db[b], ky = mid - db * hgt / (2 * EQ_MAX_DB);
+    /* cinco bandas y, separada a la derecha, la columna del refuerzo de volumen */
+    int x0 = X + 34, step = (PW - 68 - 20) / EQ_BANDS;
+    rect(x0 + (EQ_BANDS - 1) * step + step / 2 + 10, Y + 44, 1, 140, LINE);
+    for (int b = 0; b <= EQ_BANDS; b++) {
+        int vol = b == EQ_BANDS;
+        int cx = x0 + b * step + (vol ? 20 : 0), sel = b == s->eq_band;
+        if (sel) rrect(cx - 26, Y + 40, 52, 148, 6, SELBG);
+        int db = vol ? s->boost : s->eq_db[b];
+        /* volumen: 0..+12 ocupa todo el riel (desde abajo); bandas: -12..+12 desde el centro */
+        int base = vol ? top + hgt : mid;
+        int ky = vol ? top + hgt - db * hgt / BOOST_MAX_DB : mid - db * hgt / (2 * EQ_MAX_DB);
         rrect(cx - 2, top, 4, hgt, 2, CARDB);
-        rect(cx - 9, mid, 18, 1, DIM);
-        if (db) { int y0 = db > 0 ? ky : mid, y1 = db > 0 ? mid : ky; rect(cx - 2, y0, 4, y1 - y0, sel ? ACCENT : 0x6a6a72); }
+        if (!vol) rect(cx - 9, mid, 18, 1, DIM);
+        if (db) { int y0 = db > 0 ? ky : base, y1 = db > 0 ? base : ky; rect(cx - 2, y0, 4, y1 - y0, sel ? ACCENT : 0x6a6a72); }
         disc(cx, ky, 7, sel ? ACCENT : LIGHT);
         char v[12]; snprintf(v, sizeof v, db > 0 ? "+%d dB" : "%d dB", db);
         txt(sel ? b9 : f9, v, cx, top + hgt + 10, sel ? TEXT : GREY, 0, 2);
         txt(sel ? b9 : f9, lab[b], cx, top + hgt + 25, sel ? ACCENT : DIM, 0, 2);
     }
-    txt(f9, "Al mover un nivel se guarda como \"Personal\"", W / 2, Y + PH - 20, DIM, 0, 2);
+    txt(f9, s->eq_band == EQ_BANDS ? "Sube todo el volumen; el limitador evita el recorte"
+                                   : "Al mover un nivel se guarda como \"Personal\"", W / 2, Y + PH - 20, DIM, 0, 2);
 }
 void ui_draw(const UiState *s, unsigned frame) {
     g_frame = frame;

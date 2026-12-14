@@ -15,6 +15,9 @@ extern const int eq_npresets;                /* el ultimo es "Personal" */
 
 /* cambia las ganancias (dB, -12..12); se aplican en el siguiente bloque */
 void dsp_set_eq(const int *db);
+/* refuerzo de volumen en dB (0..BOOST_MAX_DB): sube todo y el limitador suave evita el recorte */
+#define BOOST_MAX_DB 12
+void dsp_set_boost(int db);
 /* procesa 'frames' cuadros estereo en su sitio; rate = frecuencia del bloque;
  * meter = 0 no mide el vumetro (pantalla en reposo) */
 void dsp_process(short *buf, int frames, int rate, int meter);

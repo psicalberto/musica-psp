@@ -4,7 +4,7 @@
 #include "library.h"
 #include "dsp.h"
 
-#define APP_VERSION "0.7.5"
+#define APP_VERSION "0.8"
 
 enum { STYLE_HIFI, STYLE_CASETE, STYLE_VINILO, STYLE_COUNT };
 enum { SCREEN_LIBRARY, SCREEN_PLAYING };
@@ -25,7 +25,8 @@ typedef struct {
     /* vumetro (ultimo bloque de audio, 0..32767) */
     int vu_rms[2], vu_peak[2];
     /* ecualizador */
-    int eq_open, eq_band, eq_preset, eq_db[EQ_BANDS];
+    int eq_open, eq_band, eq_preset, eq_db[EQ_BANDS];   /* eq_band == EQ_BANDS: columna del volumen */
+    int boost;                                         /* refuerzo de volumen (dB) */
 } UiState;
 
 #define LIB_ROWS 6

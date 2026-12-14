@@ -25,6 +25,7 @@ volatile int dsp_rms[2], dsp_peak[2];
 
 static volatile int g_db[EQ_BANDS];
 static volatile unsigned g_ver = 1;          /* sube cada vez que cambian las ganancias */
+static volatile int g_boost = 0;             /* refuerzo de volumen (dB) */
 
 typedef struct { float b0, b1, b2, a1, a2; } Coef;
 typedef struct { float x1, x2, y1, y2; } State;
@@ -44,6 +45,12 @@ void dsp_set_eq(const int *db) {
         if (v < -EQ_MAX_DB) v = -EQ_MAX_DB;
         g_db[b] = v;
     }
+    g_ver++;
+}
+void dsp_set_boost(int db) {
+    if (db < 0) db = 0;
+    if (db > BOOST_MAX_DB) db = BOOST_MAX_DB;
+    g_boost = db;
     g_ver++;
 }
 void dsp_reset(void) { memset(st, 0, sizeof st); memset(last_in, 0, sizeof last_in); }
@@ -93,7 +100,8 @@ static void update(int rate) {
         was_active[b] = db[b] != 0;
     }
     /* se baja la mitad de la mayor subida; el limitador suave se encarga del resto */
-    pre = powf(10.0f, -maxdb / 40.0f);
+    /* el refuerzo de volumen se suma aqui: sube la senal antes del limitador */
+    pre = powf(10.0f, (2 * g_boost - maxdb) / 40.0f);
     used_rate = rate;
 }
 /* limitador suave: lineal hasta -2,5 dBFS y luego se curva hacia 32767 sin recortar */
