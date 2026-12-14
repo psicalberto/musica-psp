@@ -4,6 +4,8 @@
 #include "library.h"
 #include "dsp.h"
 
+#define APP_VERSION "0.7.2"
+
 enum { STYLE_HIFI, STYLE_CASETE, STYLE_VINILO, STYLE_COUNT };
 enum { SCREEN_LIBRARY, SCREEN_PLAYING };
 

@@ -1,4 +1,4 @@
-/* Musica PSP v0.7 - reproductor de musica para PSP con interfaz grafica
+/* Musica PSP v0.7.2 - reproductor de musica para PSP con interfaz grafica
  * MP3 (Media Engine o mpg123), OGG Vorbis y FLAC; estilos Hi-Fi, casete y vinilo. */
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
@@ -34,7 +34,7 @@ static void shot(const char *name) {
 }
 #endif
 
-PSP_MODULE_INFO("MusicaPSP", 0, 0, 7);
+PSP_MODULE_INFO("MusicaPSP", 0, 0, 7);   /* version visible: APP_VERSION en ui.h */
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(16384); /* fija: dejar memoria libre para ARK-4, codecs e hilos */
 
@@ -337,7 +337,7 @@ int main(int argc, char *argv[]) {
     snprintf(g_cfgpath, sizeof g_cfgpath, "%s/ajustes.txt", appdir);
     load_settings();
     sceIoRemove(g_logpath);
-    logmsg("Musica PSP v0.7 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
+    logmsg("Musica PSP v" APP_VERSION " - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
     logmsg("carpeta=%s memoria libre=%d KB", appdir, (int)(sceKernelTotalFreeMemSize() / 1024));
 
     SDL_SetMainReady();
@@ -362,11 +362,14 @@ int main(int argc, char *argv[]) {
 
     g_ren = ren;
     ui_message("Buscando canciones…", ""); SDL_RenderPresent(ren);
+    unsigned t_splash = sceKernelGetSystemTimeLow();
     tracks = malloc(MAX_TRACKS * PATH_LEN);
     if (!tracks) fatal("Sin memoria para la lista de canciones", NULL);
     logmsg("buscando canciones...");
     scan("ms0:/MUSIC", 0);
     scan("ef0:/MUSIC", 0); /* memoria interna de la PSP Go */
+    /* que la pantalla de inicio (con la autoria) se alcance a ver aunque la busqueda sea rapida */
+    { static const unsigned MIN_US = 1200000; unsigned el = sceKernelGetSystemTimeLow() - t_splash; if (el < MIN_US) sceKernelDelayThread(MIN_US - el); }
     qsort(tracks, ntracks, PATH_LEN, cmp);
     logmsg("canciones encontradas: %d", ntracks);
     if (lib_init(tracks, ntracks) < 0) fatal("Sin memoria para la biblioteca", NULL);

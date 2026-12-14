@@ -660,6 +660,9 @@ void ui_message(const char *title, const char *sub) {
     disc(W / 2, 100, 26, 0x111113); ring(W / 2, 100, 20, CARDB); disc(W / 2, 100, 9, ACCENT); disc(W / 2, 100, 3, BG);
     txt(b10, title, W / 2, 140, TEXT, 0, 2);
     if (sub && sub[0]) txt(f9, sub, W / 2, 160, GREY, 0, 2);
+    /* autoria: discreta, al pie de la pantalla de inicio y de reposo */
+    txt(f9, "Musica PSP " APP_VERSION, W / 2, 230, DIM, 0, 2);
+    txt(f9, "Luis Alberto Pino Contreras · github.com/psicalberto", W / 2, 245, DIM, 0, 2);
 }
 /* ---------- panel del ecualizador (encima del estilo) ---------- */
 static void draw_eq(const UiState *s) {
