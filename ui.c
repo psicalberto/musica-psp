@@ -534,6 +534,11 @@ static void draw_library(const UiState *s) {
         }
         txt(on ? b10 : f10, menu[i], 16, y + 4, on ? 0xffffff : GREY, 0, 0);
     }
+    /* autoria, siempre a la vista bajo el menu */
+    txt(f9, "Hecho por", 16, 140, DIM, 90, 0);
+    txt(f9, "Luis Alberto", 16, 152, GREY, 90, 0);
+    txt(f9, "Pino Contreras", 16, 164, GREY, 90, 0);
+    txt(f9, "github.com/psicalberto", 16, 178, DIM, 90, 0);
     char cnt[32]; snprintf(cnt, sizeof cnt, "%d canciones", s->ntracks);
     txt(f9, cnt, 16, 204, DIM, 0, 0);
     /* lista */

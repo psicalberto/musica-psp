@@ -437,8 +437,8 @@ int main(int argc, char *argv[]) {
     logmsg("buscando canciones...");
     scan("ms0:/MUSIC", 0);
     scan("ef0:/MUSIC", 0); /* memoria interna de la PSP Go */
-    /* que la pantalla de inicio (con la autoria) se alcance a ver aunque la busqueda sea rapida */
-    { static const unsigned MIN_US = 1200000; unsigned el = sceKernelGetSystemTimeLow() - t_splash; if (el < MIN_US) sceKernelDelayThread(MIN_US - el); }
+    /* que la pantalla de inicio (con la autoria) se alcance a leer aunque la busqueda sea rapida */
+    { static const unsigned MIN_US = 2000000; unsigned el = sceKernelGetSystemTimeLow() - t_splash; if (el < MIN_US) sceKernelDelayThread(MIN_US - el); }
     qsort(tracks, ntracks, PATH_LEN, cmp);
     logmsg("canciones encontradas: %d", ntracks);
     if (lib_init(tracks, ntracks) < 0) fatal("Sin memoria para la biblioteca", NULL);
