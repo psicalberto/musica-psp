@@ -1,7 +1,7 @@
 /* Interfaz grafica de Musica PSP (480x272) con SDL2 + SDL2_ttf + SDL2_gfx */
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
-#include <SDL2/SDL2_gfxPrimitives.h>
+#include "geo.h"
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
@@ -94,7 +94,7 @@ static int txtw(TTF_Font *f, const char *s) { int w, h; return text_tex(f, s, 0x
 static void rect(int x, int y, int w, int h, Uint32 c) { boxRGBA(R, x, y, x + w - 1, y + h - 1, RGB(c)); }
 static void rrect(int x, int y, int w, int h, int r, Uint32 c) { roundedBoxRGBA(R, x, y, x + w - 1, y + h - 1, r, RGB(c)); }
 static void rrect_o(int x, int y, int w, int h, int r, Uint32 c) { roundedRectangleRGBA(R, x, y, x + w - 1, y + h - 1, r, RGB(c)); }
-static void disc(int x, int y, int r, Uint32 c) { filledCircleRGBA(R, x, y, r, RGB(c)); aacircleRGBA(R, x, y, r, RGB(c)); }
+static void disc(int x, int y, int r, Uint32 c) { filledCircleRGBA(R, x, y, r, RGB(c)); }
 static void ring(int x, int y, int r, Uint32 c) { aacircleRGBA(R, x, y, r, RGB(c)); }
 static void clear(Uint32 c) { SDL_SetRenderDrawColor(R, RGB(c)); SDL_RenderClear(R); }
 

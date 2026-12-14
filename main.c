@@ -85,6 +85,9 @@ static int cmp(const void *a, const void *b) { return strcasecmp(a, b); }
 /* ---------- audio ---------- */
 #define BLOCK 1024
 static short outbuf[2][BLOCK * 2] __attribute__((aligned(64)));
+#ifdef PERF
+static volatile unsigned p_dec_max = 0, p_gap_max = 0, p_late = 0, p_blocks = 0;
+#endif
 static void set_cpu(int mhz) { scePowerSetClockFrequency(mhz, mhz, mhz / 2); }
 
 static int play_track(int i) {
@@ -109,10 +112,24 @@ static int play_track(int i) {
         while (g_running) {
             if (g_req >= 0 || g_stop) { result = 0; break; }
             if (g_paused) { sceKernelDelayThread(20000); continue; }
+#ifdef PERF
+            static unsigned last_out = 0;
+            unsigned t0 = sceKernelGetSystemTimeLow();
+#endif
             int n = d->read(outbuf[cur], BLOCK);
+#ifdef PERF
+            unsigned t1 = sceKernelGetSystemTimeLow();
+            if (t1 - t0 > p_dec_max) p_dec_max = t1 - t0;
+            if (last_out && t1 - last_out > p_gap_max) p_gap_max = t1 - last_out;
+            if (last_out && t1 - last_out > (unsigned)(2 * BLOCK * 1000000 / rate)) p_late++;
+            p_blocks++;
+#endif
             if (n <= 0) break;
             if (n < BLOCK) memset(outbuf[cur] + 2 * n, 0, (BLOCK - n) * 4);
             sceAudioSRCOutputBlocking(g_vol, outbuf[cur]);
+#ifdef PERF
+            last_out = sceKernelGetSystemTimeLow();
+#endif
             cur ^= 1;
             played += n;
             g_pos = played / rate;
@@ -222,7 +239,26 @@ int main(int argc, char *argv[]) {
         st.kbps = g_kbps; st.rate = g_rate; st.src_rate = g_srate; st.bits = g_bits; st.chans = g_chans;
         if (frame % 120 == 0) st.battery = scePowerIsBatteryExist() ? scePowerGetBatteryLifePercent() : -1;
 
+#ifdef PERF
+        static unsigned fsum = 0, fmax = 0, fn = 0, lastsc = 99, lastst = 99;
+        unsigned ft0 = sceKernelGetSystemTimeLow();
+#endif
         ui_draw(&st, frame++);
+#ifdef PERF
+        unsigned fd = sceKernelGetSystemTimeLow() - ft0;
+        fsum += fd; if (fd > fmax) fmax = fd; fn++;
+        if ((unsigned)st.screen != lastsc || (unsigned)st.style != lastst) {
+            if (fn > 30 && lastsc != 99) {
+                SceUID lg = sceIoOpen("ms0:/perf.txt", PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+                char b[200];
+                int l = snprintf(b, sizeof b, "pantalla=%u estilo=%u dibujo_media=%uus dibujo_max=%uus | audio: decod_max=%uus hueco_max=%uus bloques_tarde=%u de %u\n",
+                                 lastsc, lastst, fsum / fn, fmax, p_dec_max, p_gap_max, p_late, p_blocks);
+                sceIoWrite(lg, b, l); sceIoClose(lg);
+            }
+            fsum = fmax = fn = 0; p_dec_max = p_gap_max = p_late = p_blocks = 0;
+            lastsc = st.screen; lastst = st.style;
+        }
+#endif
         SDL_RenderPresent(ren);
 #ifdef SHOTS
         switch (frame) {
