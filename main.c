@@ -47,7 +47,7 @@ static int ntracks = 0;
 static volatile int g_running = 1;
 static volatile int g_req = -1, g_stop = 0, g_cur = -1, g_paused = 0, g_shuffle = 0;
 static volatile int g_hold = 0;   /* interruptor HOLD: pantalla en reposo */
-static volatile int g_seek = -1;  /* salto pedido (segundo desde el principio) */
+static volatile int g_seek = 0;   /* salto pedido en segundos, relativo (con g_qlock) */
 static int g_req_pos = 0, g_req_paused = 0;   /* con g_req: empezar en ese segundo / en pausa */
 /* volumen: siempre al maximo; se regula con los botones de volumen de la PSP */
 static const int g_vol = PSP_AUDIO_VOLUME_MAX;
@@ -128,12 +128,16 @@ static void load_settings(void) {
     for (int i = 0; i < EQ_BANDS; i++)
         if (cfg_personal[i] < -EQ_MAX_DB || cfg_personal[i] > EQ_MAX_DB) cfg_personal[i] = 0;
 }
+#define CFG_REC 512
 static void save_settings(void) {
     char b[768];
     int n = snprintf(b, sizeof b, "estilo=%d\npreajuste=%d\npersonal=%d,%d,%d,%d,%d\ncancion=%s\nsegundo=%d\n", cfg_style, cfg_preset,
                      cfg_personal[0], cfg_personal[1], cfg_personal[2], cfg_personal[3], cfg_personal[4], cfg_track, cfg_sec);
     if (n >= (int)sizeof b) n = sizeof b - 1;
-    SceUID f = sceIoOpen(g_cfgpath, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    /* registro de tamano fijo y sin truncar: el archivo no cambia de tamano (ni la FAT),
+       asi un apagado a mitad no lo deja vacio */
+    if (n < CFG_REC) { memset(b + n, ' ', CFG_REC - 1 - n); b[CFG_REC - 1] = '\n'; n = CFG_REC; }
+    SceUID f = sceIoOpen(g_cfgpath, PSP_O_WRONLY | PSP_O_CREAT, 0777);
     if (f >= 0) { sceIoWrite(f, b, n); sceIoClose(f); }
 }
 /* ganancias del preajuste elegido ("Personal" = las del usuario) */
@@ -206,7 +210,7 @@ static int play_track(int i, int start, int start_paused) {
     if (sceAudioSRCChReserve(BLOCK, rate, 2) >= 0) {
         g_rate = rate; g_chans = ch; g_kbps = kbps; g_fmt = d->name;
         g_len = dec_len; g_bits = dec_bits; g_srate = dec_src_rate;
-        g_cur = i; g_pos = 0;
+        QLOCK(); g_cur = i; g_pos = 0; g_seek = 0; QUNLOCK();   /* un salto pedido para la anterior no vale */
         /* continuar donde se quedo */
         if (start > 0 && d->seek && (dec_len <= 0 || start < dec_len - 1) && d->seek(start) == 0) {
             played = (long)start * rate; g_pos = start;
@@ -214,11 +218,14 @@ static int play_track(int i, int start, int start_paused) {
         if (start_paused) g_paused = 1;
         while (g_running) {
             if (g_req >= 0 || g_stop) { result = 0; break; }
-            if (g_seek >= 0) {   /* avance/retroceso con ◄► (tambien en pausa) */
-                int t = g_seek; g_seek = -1;
+            if (g_seek) {   /* avance/retroceso con ◄► (tambien en pausa), sobre la posicion real */
+                QLOCK(); int t = (int)(played / rate) + g_seek; g_seek = 0; QUNLOCK();
+                if (t < 0) t = 0;
                 if (dec_len > 0 && t >= dec_len) { result = 1; break; }   /* pasado el final: siguiente */
                 if (d->seek && d->seek(t) == 0) { played = (long)t * rate; g_pos = t; dsp_reset(); }
             }
+            /* salvaguarda: si el decodificador no avisa del final, no sonar en silencio sin fin */
+            if (dec_len > 0 && played / rate > dec_len + dec_len / 2 + 10) break;
             if (g_paused) { sceKernelDelayThread(20000); continue; }
 #ifdef PERF
             unsigned t0 = sceKernelGetSystemTimeLow();
@@ -292,7 +299,7 @@ static int audio_thread(SceSize a, void *p) {
     while (g_running) {
         QLOCK();
         int r = g_req, rpos = g_req_pos, rpau = g_req_paused;
-        if (r >= 0) { g_req = -1; g_paused = 0; g_req_pos = g_req_paused = 0; g_seek = -1; }
+        if (r >= 0) { g_req = -1; g_paused = 0; g_req_pos = g_req_paused = 0; g_seek = 0; }
         QUNLOCK();
         if (r >= 0) {
             int fin = play_track(r, rpos, rpau);
@@ -406,6 +413,8 @@ int main(int argc, char *argv[]) {
     preset_gains(cfg_preset, st.eq_db);
     dsp_set_eq(st.eq_db);
     int dirty = 0, was_hold = 0;   /* dirty: fotogramas hasta guardar los ajustes */
+    int sv_cur = -2, sv_pos = -100, sv_wait = 0;   /* ultima cancion/segundo guardados */
+    int seek_lock = 0, seen_cur = -1;   /* ◄► mantenido no sigue saltando en la pista nueva */
     LibPos pos;
     memset(&pos, 0, sizeof pos);
     char crumb[300];
@@ -427,7 +436,13 @@ int main(int argc, char *argv[]) {
                 ui_message("Pantalla en reposo", "HOLD activado: la música sigue sonando");
                 SDL_RenderPresent(ren);
                 was_hold = 1;
-                if (g_cur >= 0) { snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = g_pos; save_settings(); }
+                if (g_cur >= 0) { snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = sv_pos = g_pos; sv_cur = g_cur; save_settings(); }
+            }
+            /* en el bolsillo: guardar al cambiar de pista y, como mucho, cada 2 min */
+            if (g_cur >= 0 && (g_cur != sv_cur || g_pos - sv_pos >= 120)) {
+                sv_cur = g_cur; sv_pos = g_pos;
+                snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = g_pos;
+                save_settings();
             }
             old = now;
             sceKernelDelayThread(100000);
@@ -437,6 +452,8 @@ int main(int argc, char *argv[]) {
         const unsigned rep = PSP_CTRL_UP | PSP_CTRL_DOWN | PSP_CTRL_LEFT | PSP_CTRL_RIGHT;
         if (now & rep) { if (++hold > 20 && hold % 4 == 0) pr |= now & rep; } else hold = 0;
         old = now;
+        if (g_cur != seen_cur) { seen_cur = g_cur; if (now & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) seek_lock = 1; }
+        if (!(now & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) seek_lock = 0;
 
         if (pr & PSP_CTRL_START) { st.screen = st.screen == SCREEN_LIBRARY ? SCREEN_PLAYING : SCREEN_LIBRARY; st.eq_open = 0; }
         if (pr & PSP_CTRL_SQUARE) g_stop = 1;
@@ -532,9 +549,8 @@ int main(int argc, char *argv[]) {
             if (pr & (PSP_CTRL_CIRCLE | PSP_CTRL_SELECT | PSP_CTRL_CROSS)) st.eq_open = 0;
         } else {
             if (pr & PSP_CTRL_SELECT) { st.eq_open = 1; st.eq_band = 0; }
-            if ((pr & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) && g_cur >= 0) {
-                int t = g_pos + (pr & PSP_CTRL_RIGHT ? 10 : -10);
-                g_seek = t < 0 ? 0 : t;
+            if ((pr & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) && g_cur >= 0 && !seek_lock) {
+                QLOCK(); g_seek += pr & PSP_CTRL_RIGHT ? 10 : -10; QUNLOCK();
             }
             if (pr & PSP_CTRL_CIRCLE && g_cur >= 0) g_paused = !g_paused;
             if (pr & (PSP_CTRL_CROSS | PSP_CTRL_RTRIGGER | PSP_CTRL_LTRIGGER)) {
@@ -555,11 +571,23 @@ int main(int argc, char *argv[]) {
         st.cur = g_cur; st.paused = g_paused; st.shuffle = g_shuffle;
         for (int c = 0; c < 2; c++) { st.vu_rms[c] = dsp_rms[c]; st.vu_peak[c] = dsp_peak[c]; }
         if (dirty > 0 && --dirty == 0) save_settings();
-        /* recordar la cancion y el segundo: al cambiar, cada 30 s y al pausar */
-        static int sv_cur = -2, sv_pos = -100;
-        if (g_cur >= 0 && (g_cur != sv_cur || g_pos - sv_pos >= 30 || g_pos < sv_pos || (g_paused && g_pos != sv_pos))) {
-            sv_cur = g_cur; sv_pos = g_pos;
-            snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = g_pos;
+        /* recordar la cancion y el segundo: al cambiar de pista y cada 60 s; tras un salto
+           o una pausa, cuando lleve 2 s quieto y sin botones (nada de rafagas al mantener ◄►) */
+        if (g_cur >= 0) {
+            int now_save = g_cur != sv_cur || g_pos - sv_pos >= 60;
+            if (!now_save && g_pos != sv_pos && (g_pos < sv_pos || g_paused)) {
+                if (now & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) sv_wait = 120;
+                else if (sv_wait == 0) sv_wait = 120;
+                else if (--sv_wait == 0) now_save = 1;
+            }
+            if (now_save) {
+                sv_cur = g_cur; sv_pos = g_pos; sv_wait = 0;
+                snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = g_pos;
+                save_settings();
+            }
+        } else if (sv_cur >= 0) {   /* parada o fin de la lista: no hay nada que continuar */
+            sv_cur = -1; sv_pos = -100; sv_wait = 0;
+            cfg_track[0] = 0; cfg_sec = 0;
             save_settings();
         }
         st.pos = g_pos; st.len = g_len; st.fmt = (const char *)g_fmt;

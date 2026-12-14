@@ -7,8 +7,12 @@
 
 static unsigned char mp3Buf[16 * 1024] __attribute__((aligned(64)));
 static unsigned char pcmBuf[16 * (1152 / 2)] __attribute__((aligned(64)));
+static unsigned char scan[4096];
 static SceUID fd = -1;
-static int h = -1, mch = 2, remf = 0, mrate = 44100;
+static int h = -1, mch = 2, remf = 0, mrate = 44100, kbps0 = 0, eof = 0, tail = 0;
+static int s_start = 0, s_end = 0;   /* bytes de audio: desde el ID3 hasta el final */
+static int x_frames = 0, x_bytes = 0, x_toc = 0, spf = 1152;   /* cabecera Xing/Info (VBR) */
+static unsigned char toc[100];
 static short *rem;
 
 static int id3_size(SceUID f) {
@@ -18,13 +22,80 @@ static int id3_size(SceUID f) {
     int s = ((b[6] & 0x7f) << 21) | ((b[7] & 0x7f) << 14) | ((b[8] & 0x7f) << 7) | (b[9] & 0x7f);
     return s + 10 + ((b[5] & 0x10) ? 10 : 0);
 }
+
+/* ---- cabeceras de cuadro MP3 (capa III) ---- */
+typedef struct { int ver, rate, len, mono; } Hdr;   /* ver: 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5 */
+static int parse_hdr(const unsigned char *p, Hdr *o) {
+    static const short br1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
+    static const short br2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
+    static const int sr[3] = { 44100, 48000, 32000 };
+    if (p[0] != 0xFF || (p[1] & 0xE0) != 0xE0) return 0;
+    int ver = (p[1] >> 3) & 3, layer = (p[1] >> 1) & 3, bi = p[2] >> 4, si = (p[2] >> 2) & 3, pad = (p[2] >> 1) & 1;
+    if (ver == 1 || layer != 1 || bi == 0 || bi == 15 || si == 3) return 0;
+    int rate = sr[si] >> (ver == 3 ? 0 : ver == 2 ? 1 : 2);
+    int br = (ver == 3 ? br1[bi] : br2[bi]) * 1000;
+    o->ver = ver; o->rate = rate; o->mono = (p[3] >> 6) == 3;
+    o->len = (ver == 3 ? 144 : 72) * br / rate + pad;
+    return o->len > 4;
+}
+/* primer cuadro valido a partir de 'pos' (dos cabeceras seguidas que cuadran); -1 si no hay */
+static int find_frame(int pos, Hdr *out) {
+    if (sceIoLseek32(fd, pos, PSP_SEEK_SET) < 0) return -1;
+    int n = sceIoRead(fd, scan, sizeof scan);
+    for (int i = 0; i + 4 <= n; i++) {
+        Hdr a, b;
+        if (!parse_hdr(scan + i, &a)) continue;
+        int j = i + a.len;
+        if (j + 4 <= n && (!parse_hdr(scan + j, &b) || b.ver != a.ver || b.rate != a.rate)) continue;
+        if (out) *out = a;
+        return pos + i;
+    }
+    return -1;
+}
+/* lee la cabecera Xing/Info del primer cuadro: numero de cuadros y tabla de saltos */
+static void read_xing(void) {
+    Hdr a;
+    x_frames = x_bytes = x_toc = 0;
+    int p = find_frame(s_start, &a);
+    if (p < 0) return;
+    spf = a.ver == 3 ? 1152 : 576;
+    int off = (a.ver == 3 ? (a.mono ? 17 : 32) : (a.mono ? 9 : 17)) + 4;
+    const unsigned char *x = scan + (p - s_start) + off;
+    if (x + 120 > scan + sizeof scan) return;
+    if (memcmp(x, "Xing", 4) && memcmp(x, "Info", 4)) return;
+    unsigned fl = (x[4] << 24) | (x[5] << 16) | (x[6] << 8) | x[7];
+    x += 8;
+    if (fl & 1) { x_frames = (x[0] << 24) | (x[1] << 16) | (x[2] << 8) | x[3]; x += 4; }
+    if (fl & 2) { x_bytes = (x[0] << 24) | (x[1] << 16) | (x[2] << 8) | x[3]; x += 4; }
+    if (fl & 4) { memcpy(toc, x, 100); x_toc = 1; }
+}
+
 static int fill(void) {
     unsigned char *dst; SceInt32 w, pos;
+    if (eof) return 0;
     if (sceMp3GetInfoToAddStreamData(h, &dst, &w, &pos) < 0) return -1;
+    if (w <= 0) { eof = 1; return 0; }
     if (sceIoLseek32(fd, pos, PSP_SEEK_SET) < 0) return -1;
     int r = sceIoRead(fd, dst, w);
-    if (r <= 0) return r;
+    if (r <= 0) { eof = 1; return 0; }   /* fin del archivo: lo que queda en el buffer y se acaba */
     return sceMp3NotifyAddStreamData(h, r) < 0 ? -1 : r;
+}
+/* (re)abre el Media Engine con el audio desde el byte 'from' */
+static int me_start(int from) {
+    if (h >= 0) { sceMp3ReleaseMp3Handle(h); h = -1; }
+    SceMp3InitArg a;
+    memset(&a, 0, sizeof a);
+    a.mp3StreamStart = from;
+    a.mp3StreamEnd = s_end;
+    a.mp3Buf = mp3Buf; a.mp3BufSize = sizeof mp3Buf;
+    a.pcmBuf = pcmBuf; a.pcmBufSize = sizeof pcmBuf;
+    h = sceMp3ReserveMp3Handle(&a);
+    if (h < 0) return -1;
+    eof = 0; tail = 0; remf = 0;
+    fill();
+    if (sceMp3Init(h) < 0) return -1;
+    sceMp3SetLoopNum(h, 0);
+    return 0;
 }
 static void mp3_close(void) {
     if (h >= 0) sceMp3ReleaseMp3Handle(h);
@@ -34,22 +105,19 @@ static void mp3_close(void) {
 static int mp3_open(const char *path, int *rate, int *chans, int *kbps) {
     fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
     if (fd < 0) return -1;
-    SceMp3InitArg a;
-    memset(&a, 0, sizeof a);
-    a.mp3StreamStart = id3_size(fd);
-    a.mp3StreamEnd = sceIoLseek32(fd, 0, PSP_SEEK_END);
-    a.mp3Buf = mp3Buf; a.mp3BufSize = sizeof mp3Buf;
-    a.pcmBuf = pcmBuf; a.pcmBufSize = sizeof pcmBuf;
-    h = sceMp3ReserveMp3Handle(&a);
-    if (h < 0) { mp3_close(); return -1; }
-    fill();
-    if (sceMp3Init(h) < 0) { mp3_close(); return -1; }
-    sceMp3SetLoopNum(h, 0);
+    s_start = id3_size(fd);
+    s_end = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    read_xing();
+    if (me_start(s_start) < 0) { mp3_close(); return -1; }
     *rate = mrate = sceMp3GetSamplingRate(h);
     *chans = mch = sceMp3GetMp3ChannelNum(h);
-    *kbps = sceMp3GetBitRate(h);
-    if (*kbps > 0) dec_len = (int)((long long)(a.mp3StreamEnd - a.mp3StreamStart) * 8 / (*kbps * 1000));
-    remf = 0;
+    *kbps = kbps0 = sceMp3GetBitRate(h);
+    if (x_frames > 0 && mrate > 0) {                  /* VBR con cabecera: duracion exacta */
+        dec_len = (int)((long long)x_frames * spf / mrate);
+        int bytes = x_bytes > 0 ? x_bytes : s_end - s_start;
+        if (dec_len > 0) *kbps = (int)((long long)bytes * 8 / dec_len / 1000);
+    } else if (kbps0 > 0)
+        dec_len = (int)((long long)(s_end - s_start) * 8 / (kbps0 * 1000));
     return 0;
 }
 static int mp3_read(short *out, int frames) {
@@ -57,9 +125,11 @@ static int mp3_read(short *out, int frames) {
     while (w < frames) {
         if (remf == 0) {
             if (sceMp3CheckStreamDataNeeded(h) > 0 && fill() < 0) break;
+            if (eof && ++tail > 200) break;           /* tras el final del archivo: solo lo que quedaba en el buffer */
             short *b;
             int n = sceMp3Decode(h, &b);
-            /* un cuadro roto (p. ej. justo tras un salto) no termina la cancion: se salta */
+            if (n == (int)0x80671402) break;          /* fin de los datos */
+            /* un cuadro roto suelto no termina la cancion: se salta */
             if (n < 0 && ++errs <= 8) continue;
             if (n <= 0) break;
             errs = 0;
@@ -71,11 +141,25 @@ static int mp3_read(short *out, int frames) {
     }
     return w;
 }
-/* el Media Engine salta por cuadros MP3: 1152 muestras (MPEG-1) o 576 (MPEG-2/2.5) */
+/* salto: se calcula el byte (tabla Xing si es VBR, si no por tasa fija), se busca
+ * el cuadro siguiente y se vuelve a abrir el Media Engine desde ahi */
 static int mp3_seek(int sec) {
-    int spf = sceMp3GetMPEGVersion(h) == 3 ? 1152 : 576;   /* 3 = MPEG-1 */
-    if (sceMp3ResetPlayPositionByFrame(h, (SceUInt32)((long long)sec * mrate / spf)) < 0) return -1;
-    remf = 0;
+    int len = s_end - s_start, pos;
+    if (sec <= 0) pos = s_start;
+    else if (x_toc && dec_len > 0) {
+        float pc = sec * 100.0f / dec_len;
+        if (pc > 99.9f) pc = 99.9f;
+        int i = (int)pc;
+        float a = toc[i], b = i < 99 ? toc[i + 1] : 256.0f;
+        int bytes = x_bytes > 0 && x_bytes <= len ? x_bytes : len;
+        pos = s_start + (int)((a + (b - a) * (pc - i)) / 256.0f * bytes);
+    } else if (kbps0 > 0)
+        pos = s_start + (int)((long long)sec * kbps0 * 125);
+    else return -1;
+    if (pos >= s_end - 4) return -1;
+    if (pos > s_start) pos = find_frame(pos, NULL);
+    if (pos < 0) return -1;
+    if (me_start(pos) < 0) return -1;
     return 0;
 }
 const Decoder dec_mp3 = { "MP3", 222, mp3_open, mp3_read, mp3_close, mp3_seek };
