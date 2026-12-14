@@ -48,6 +48,7 @@ static int mp3_open(const char *path, int *rate, int *chans, int *kbps) {
     *rate = sceMp3GetSamplingRate(h);
     *chans = mch = sceMp3GetMp3ChannelNum(h);
     *kbps = sceMp3GetBitRate(h);
+    if (*kbps > 0) dec_len = (int)((long long)(a.mp3StreamEnd - a.mp3StreamStart) * 8 / (*kbps * 1000));
     remf = 0;
     return 0;
 }
@@ -67,4 +68,4 @@ static int mp3_read(short *out, int frames) {
     }
     return w;
 }
-const Decoder dec_mp3 = { "MP3", 133, mp3_open, mp3_read, mp3_close };
+const Decoder dec_mp3 = { "MP3", 222, mp3_open, mp3_read, mp3_close };

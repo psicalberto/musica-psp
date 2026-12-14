@@ -13,6 +13,8 @@ typedef struct {
 } Decoder;
 
 extern const Decoder dec_mp3, dec_mp3sw, dec_ogg, dec_flac;
+/* datos extra que rellena open(): duracion (s), bits y frecuencia originales (FLAC) */
+extern int dec_len, dec_bits, dec_src_rate;
 
 /* copia k cuadros de 'in' (mono o estereo) a 'out' estereo */
 static inline void to_stereo(short *out, const short *in, int k, int ch) {

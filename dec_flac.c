@@ -56,6 +56,8 @@ static int flac_open(const char *path, int *rate, int *chans, int *kbps) {
         fclose(f);
         if (total > 0) *kbps = (int)((double)sz * 8 * srate / total / 1000);
     }
+    dec_bits = sbps; dec_src_rate = srate;
+    if (total > 0) dec_len = (int)(total / srate);
     if (srate > 48000 && srate % 2 == 0) { decim = 1; srate /= 2; }
     if (srate > 48000) { flac_close(); return -1; }
     *rate = srate;

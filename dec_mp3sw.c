@@ -24,6 +24,8 @@ static int sw_open(const char *path, int *rate, int *chans, int *kbps) {
     struct mpg123_frameinfo fi;
     *kbps = mpg123_info(mh, &fi) == MPG123_OK ? fi.bitrate : 0;
     *rate = r;
+    off_t n = mpg123_length(mh);
+    if (n > 0 && r > 0) dec_len = (int)(n / r);
     *chans = sch = ch;
     return 0;
 }

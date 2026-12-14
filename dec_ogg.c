@@ -16,6 +16,8 @@ static int ogg_open(const char *path, int *rate, int *chans, int *kbps) {
     if (!vi || vi->channels < 1 || vi->channels > 2) { ov_clear(&vf); open_ok = 0; return -1; }
     *rate = vi->rate;
     *chans = och = vi->channels;
+    double tt = ov_time_total(&vf, -1);
+    if (tt > 0) dec_len = (int)tt;
     long br = ov_bitrate(&vf, -1);
     *kbps = br > 0 ? br / 1000 : vi->bitrate_nominal / 1000;
     return 0;
