@@ -16,6 +16,16 @@ static const char *rel_path(const char *path) {
     const char *m = strstr(path, "/MUSIC/");
     return m ? m + 7 : path;
 }
+/* si un recorte dejo una letra UTF-8 a medias al final, quitarla */
+static void utf8_trim(char *s) {
+    size_t n = strlen(s);
+    if (!n || !(s[n - 1] & 0x80)) return;
+    size_t i = n - 1;
+    while (i > 0 && (s[i] & 0xC0) == 0x80) i--;
+    unsigned char c = (unsigned char)s[i];
+    size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (n - i < need) s[i] = 0;
+}
 static void track_info(const char *path, char *title, char *artist, char *album) {
     const char *b = strrchr(path, '/'); b = b ? b + 1 : path;
     const char *p = b;
@@ -34,6 +44,7 @@ static void track_info(const char *path, char *title, char *artist, char *album)
     }
     if (d2[0]) { snprintf(artist, TXT, "%s", d1); snprintf(album, TXT, "%s", d2); }
     else { snprintf(artist, TXT, "Artista desconocido"); snprintf(album, TXT, "%s", d1); }
+    utf8_trim(title); utf8_trim(artist); utf8_trim(album);
 }
 static int by_artist(const void *a, const void *b);
 static int by_album(const void *a, const void *b);
@@ -64,16 +75,6 @@ static int by_album(const void *a, const void *b) {
     if (!c) c = strcasecmp(g_artist[x], g_artist[y]);
     return c ? c : x - y;
 }
-/* si un recorte dejo una letra UTF-8 a medias al final, quitarla */
-static void utf8_trim(char *s) {
-    size_t n = strlen(s);
-    if (!n || !(s[n - 1] & 0x80)) return;
-    size_t i = n - 1;
-    while (i > 0 && (s[i] & 0xC0) == 0x80) i--;
-    unsigned char c = (unsigned char)s[i];
-    size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-    if (n - i < need) s[i] = 0;
-}
 /* tramo de carpeta de la cancion t justo debajo de la carpeta key (longitud kl) */
 static const char *folder_seg(int t, size_t kl, int *len) {
     const char *rel = rel_path(g_tracks[t]) + (kl ? kl + 1 : 0);
@@ -91,8 +92,13 @@ int lib_folder_key(const LibPos *p, int t, char *out, int n) {
 static void add(LibItem *out, int *k, int max, int type, int track, const char *label) {
     if (*k >= max) return;
     out[*k].type = type; out[*k].track = track; out[*k].count = 1;
-    snprintf(out[*k].label, sizeof out[*k].label, "%s", label);
-    utf8_trim(out[*k].label);
+    char *l = out[*k].label;
+    snprintf(l, sizeof out[*k].label, "%s", label);
+    if (strlen(label) >= sizeof out[*k].label) {   /* recortado: terminar en "…" */
+        l[sizeof out[*k].label - 4] = 0;
+        utf8_trim(l);
+        strcat(l, "…");
+    }
     (*k)++;
 }
 
@@ -148,7 +154,16 @@ int lib_build(const LibPos *p, LibItem *out, int max, char *crumb, int crumbn) {
                     }
                     if (!found) {
                         char seg[TXT];
-                        snprintf(seg, sizeof seg, "%.*s", len, rel);
+                        if (len < TXT) snprintf(seg, sizeof seg, "%.*s", len, rel);
+                        else {
+                            /* nombre demasiado largo: principio + "…" + final, para distinguir carpetas parecidas */
+                            int tail = 30;
+                            while (tail < len && (rel[len - tail] & 0xC0) == 0x80) tail++;
+                            snprintf(seg, 60, "%s", rel);
+                            utf8_trim(seg);
+                            size_t h = strlen(seg);
+                            snprintf(seg + h, sizeof seg - h, "…%.*s", tail, rel + len - tail);
+                        }
                         add(out, &k, max, IT_FOLDER, i, seg);
                     }
                 } else if (pass == 1 && !sl) add(out, &k, max, IT_TRACK, i, g_title[i]);

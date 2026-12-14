@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include "ui.h"
 #include "library.h"
+#include "dsp.h"
 
 #define W 480
 #define H 272
@@ -47,6 +48,13 @@ static TC cache[96];
 static SDL_Texture *text_tex(TTF_Font *f, const char *s, Uint32 col, int *w, int *h) {
     char buf[96];
     snprintf(buf, sizeof buf, "%s", s);
+    if (strlen(s) >= sizeof buf) {   /* recortado: no dejar una letra UTF-8 a medias */
+        size_t n = strlen(buf), i = n - 1;
+        while (i > 0 && (buf[i] & 0xC0) == 0x80) i--;
+        unsigned char c = (unsigned char)buf[i];
+        size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if (n - i < need) buf[i] = 0;
+    }
     TC *victim = &cache[0];
     for (int i = 0; i < 96; i++) {
         TC *c = &cache[i];
@@ -191,11 +199,51 @@ static void topbar(const UiState *s, const char *left, Uint32 bg, Uint32 fg, Uin
     int rx = W - 14 - txtw(f10, b);
     txt(f10, b, rx, 4, fg, 0, 0);
     ic_battery(rx - 22, 7, s->battery, fg);
-    if (s->shuffle) ic_shuffle(rx - 40, 11, ACCENT);
+    int ex = rx - 30;
+    if (s->shuffle) { ic_shuffle(rx - 40, 11, ACCENT); ex = rx - 56; }
+    int eq = 0; for (int i = 0; i < EQ_BANDS; i++) eq |= s->eq_db[i];
+    if (eq) txt(b9, "EQ", ex, 5, ACCENT, 0, 1);
 }
 static void nothing_playing(const UiState *s, Uint32 fg) {
     txt(b10, "Nada sonando", W / 2, 110, fg, 0, 2);
     txt(f9, s->qlen > 0 ? "X: reproducir la lista  ·  START: biblioteca" : "Pulsa START para ir a la biblioteca", W / 2, 128, fg, 0, 2);
+}
+
+/* ---------- vumetro ---------- */
+static float vu_lv[2], vu_pk[2];
+static int vu_hold[2];
+static float vu_norm(int v) {          /* -48 dB .. 0 dB -> 0..1 */
+    if (v < 2) return 0;
+    float n = (20.0f * log10f(v / 32767.0f) + 48.0f) / 48.0f;
+    return n < 0 ? 0 : n > 1 ? 1 : n;
+}
+static void vu_update(const UiState *s) {
+    int live = s->cur >= 0 && !s->paused;
+    for (int c = 0; c < 2; c++) {
+        float r = live ? vu_norm(s->vu_rms[c]) : 0, p = live ? vu_norm(s->vu_peak[c]) : 0;
+        vu_lv[c] = r > vu_lv[c] ? vu_lv[c] + (r - vu_lv[c]) * 0.6f : vu_lv[c] - 0.02f;   /* sube rapido, baja suave */
+        if (vu_lv[c] < 0) vu_lv[c] = 0;
+        if (p >= vu_pk[c]) { vu_pk[c] = p; vu_hold[c] = 30; }        /* marca de pico: 0,5 s quieta */
+        else if (vu_hold[c] > 0) vu_hold[c]--;
+        else if ((vu_pk[c] -= 0.012f) < 0) vu_pk[c] = 0;
+    }
+}
+static Uint32 vu_col(float f, int vintage) {
+    if (f > 0.88f) return 0xff5a4f;
+    if (f > 0.70f) return vintage ? 0xff8a3d : 0xffc857;
+    return vintage ? 0xe5c07b : GREEN;
+}
+/* barra de segmentos; vertical: crece hacia arriba desde y+h */
+static void vu_bar(int x, int y, int w, int h, int nseg, int c, int vertical, int vintage, Uint32 off) {
+    int len = vertical ? h : w, gap = 2, sl = (len - (nseg - 1) * gap) / nseg;
+    int pki = vu_pk[c] > 0.02f ? (int)(vu_pk[c] * nseg) : -1;
+    if (pki >= nseg) pki = nseg - 1;
+    for (int i = 0; i < nseg; i++) {
+        float f = (i + 0.5f) / nseg;
+        Uint32 col = (f <= vu_lv[c] || i == pki) ? vu_col(f, vintage) : off;
+        if (vertical) rect(x, y + h - (i + 1) * sl - i * gap, w, sl, col);
+        else rect(x + i * (sl + gap), y, sl, h, col);
+    }
 }
 
 /* ---------- estilo Hi-Fi ---------- */
@@ -261,6 +309,7 @@ static void bottom_hints(int y, Uint32 bg, Uint32 line, Uint32 c) {
     x = hint(x, y, B_TEXT, "L/R", "Pista", c);
     x = hint(x, y, B_TRI, NULL, "Aleatorio", c);
     x = hint(x, y, B_UPDOWN, NULL, "Estilo", c);
+    x = hint(x, y, B_TEXT, "SELECT", "EQ", c);
     hint(x, y, B_TEXT, "START", "Biblioteca", c);
 }
 static void draw_hifi(const UiState *s) {
@@ -277,6 +326,19 @@ static void draw_hifi(const UiState *s) {
     txt(f10, al, x, 104, GREY, w, 0);
     progress(s, x, 130, w, CARDB, ACCENT, 0xffffff, GREY);
     transport(s, x + (w - 140) / 2, 175, TEXT, GREY, TEXT, BG);
+    /* vumetro estereo con escala en dB */
+    int vx = 34, vw = W - vx - 36;
+    txt(b8, "L", 18, 207, GREY, 0, 0);
+    txt(b8, "R", 18, 220, GREY, 0, 0);
+    vu_bar(vx, 210, vw, 7, 48, 0, 0, 0, 0x1f1f22);
+    vu_bar(vx, 223, vw, 7, 48, 1, 0, 0, 0x1f1f22);
+    static const int marks[] = { -40, -30, -20, -12, -6, -3, 0 };
+    for (int i = 0; i < 7; i++) {
+        char m[8]; snprintf(m, sizeof m, "%d", marks[i]);
+        int mx = vx + (int)(vw * (marks[i] + 48) / 48.0f);
+        txt(f9, m, mx, 233, DIM, 0, 2);
+    }
+    txt(f9, "dB", W - 16, 233, DIM, 0, 1);
     bottom_hints(252, BG, LINE, DIM);
 }
 
@@ -368,7 +430,12 @@ static void draw_casete(const UiState *s) {
         if (s->bits) snprintf(f, sizeof f, "%s / %s   ·   %s · %d/%s", a, s->len > 0 ? b : "--:--", s->fmt, s->bits, k);
         else snprintf(f, sizeof f, "%s / %s   ·   %s · %s", a, s->len > 0 ? b : "--:--", s->fmt, k);
         txt(f9, f, W / 2, 226, C_GREY, 0, 2);
-    }
+    } else if (s->qlen > 0) txt(f9, "X: reproducir la lista  ·  START: biblioteca", W / 2, 226, C_GREY, 0, 2);
+    /* vumetros de LEDs a los lados de la cinta */
+    vu_bar(28, 40, 16, 168, 16, 0, 1, 1, 0x2a2522);
+    vu_bar(436, 40, 16, 168, 16, 1, 1, 1, 0x2a2522);
+    txt(b8, "L", 36, 212, C_GREY, 0, 2);
+    txt(b8, "R", 444, 212, C_GREY, 0, 2);
     bottom_hints(252, C_BG, 0, C_GREY);
 }
 
@@ -423,6 +490,10 @@ static void draw_vinilo(const UiState *s) {
         if (s->bits) snprintf(f, sizeof f, "%s · %d bit · %s", s->fmt, s->bits, k);
         else snprintf(f, sizeof f, "%s · %d kbps · %s", s->fmt, s->kbps, k);
         txt(f9, f, x, 126, ACCENT, w, 0);
+        vu_bar(x + 12, 36, w - 12, 4, 32, 0, 0, 0, 0x1f1f22);
+        vu_bar(x + 12, 44, w - 12, 4, 32, 1, 0, 0, 0x1f1f22);
+        txt(f8, "L", x, 30, DIM, 0, 0);
+        txt(f8, "R", x, 40, DIM, 0, 0);
         progress(s, x, 154, w, CARDB, ACCENT, 0xffffff, GREY);
         transport(s, x + (w - 140) / 2, 200, TEXT, GREY, TEXT, BG);
     }
@@ -519,7 +590,7 @@ static void draw_library(const UiState *s) {
         x = hint(x, y, B_UPDOWN, NULL, "Elegir vista", DIM);
         x = hint(x, y, B_LEFTRIGHT, NULL, "Ir a la lista", DIM);
         x = hint(x, y, B_TRI, NULL, "Aleatorio", DIM);
-        x = hint(x, y, B_TEXT, "SELECT", "Pausa", DIM);
+        if (s->cur >= 0) x = hint(x, y, B_TEXT, "SELECT", s->paused ? "Seguir" : "Pausa", DIM);
         hint(x, y, B_TEXT, "START", "Ahora suena", DIM);
     } else {
         int track = s->nitems > 0 && s->items[s->sel].type == IT_TRACK;
@@ -581,10 +652,48 @@ void ui_message(const char *title, const char *sub) {
     txt(b10, title, W / 2, 140, TEXT, 0, 2);
     if (sub && sub[0]) txt(f9, sub, W / 2, 160, GREY, 0, 2);
 }
+/* ---------- panel del ecualizador (encima del estilo) ---------- */
+static void draw_eq(const UiState *s) {
+    boxRGBA(R, 0, 23, W - 1, 251, 0, 0, 0, 150);
+    int X = 62, Y = 32, PW = W - 2 * X, PH = 216;
+    rrect(X, Y, PW, PH, 8, 0x141416);
+    rrect_o(X, Y, PW, PH, 8, CARDB);
+    txt(b10, "Ecualizador", X + 16, Y + 9, TEXT, 0, 0);
+    /* preajuste:  L  Nombre  R */
+    int rx = X + PW - 16 - txtw(b8, "R");
+    glyph(rx, Y + 10, B_TEXT, "R", DIM);
+    int nx = rx - 8 - txtw(b10, eq_presets[s->eq_preset].name);
+    txt(b10, eq_presets[s->eq_preset].name, nx, Y + 9, ACCENT, 0, 0);
+    glyph(nx - 8 - txtw(b8, "L") - 4, Y + 10, B_TEXT, "L", DIM);
+    rect(X + 12, Y + 32, PW - 24, 1, LINE);
+    static const char *lab[EQ_BANDS] = { "60 Hz", "250 Hz", "1 kHz", "4 kHz", "12 kHz" };
+    int top = Y + 52, hgt = 100, mid = top + hgt / 2;
+    for (int b = 0; b < EQ_BANDS; b++) {
+        int cx = X + 40 + b * (PW - 80) / (EQ_BANDS - 1), sel = b == s->eq_band;
+        if (sel) rrect(cx - 30, Y + 40, 60, 148, 6, SELBG);
+        int db = s->eq_db[b], ky = mid - db * hgt / (2 * EQ_MAX_DB);
+        rrect(cx - 2, top, 4, hgt, 2, CARDB);
+        rect(cx - 9, mid, 18, 1, DIM);
+        if (db) { int y0 = db > 0 ? ky : mid, y1 = db > 0 ? mid : ky; rect(cx - 2, y0, 4, y1 - y0, sel ? ACCENT : 0x6a6a72); }
+        disc(cx, ky, 7, sel ? ACCENT : LIGHT);
+        char v[12]; snprintf(v, sizeof v, db > 0 ? "+%d dB" : "%d dB", db);
+        txt(sel ? b9 : f9, v, cx, top + hgt + 10, sel ? TEXT : GREY, 0, 2);
+        txt(sel ? b9 : f9, lab[b], cx, top + hgt + 25, sel ? ACCENT : DIM, 0, 2);
+    }
+    int x = X + 14, y = Y + PH - 20;
+    x = hint(x, y, B_LEFTRIGHT, NULL, "Banda", DIM);
+    x = hint(x, y, B_UPDOWN, NULL, "Nivel", DIM);
+    x = hint(x, y, B_TEXT, "L/R", "Preajuste", DIM);
+    hint(x, y, B_CIRCLE, NULL, "Cerrar", DIM);
+}
 void ui_draw(const UiState *s, unsigned frame) {
     g_frame = frame;
+    vu_update(s);
     if (s->screen == SCREEN_LIBRARY) draw_library(s);
-    else if (s->style == STYLE_CASETE) draw_casete(s);
-    else if (s->style == STYLE_VINILO) draw_vinilo(s);
-    else draw_hifi(s);
+    else {
+        if (s->style == STYLE_CASETE) draw_casete(s);
+        else if (s->style == STYLE_VINILO) draw_vinilo(s);
+        else draw_hifi(s);
+        if (s->eq_open) draw_eq(s);
+    }
 }

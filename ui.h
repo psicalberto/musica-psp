@@ -19,6 +19,10 @@ typedef struct {
     int nitems, view, menu_focus;
     const char *crumb;
     int qpos, qlen;
+    /* vumetro (ultimo bloque de audio, 0..32767) */
+    int vu_rms[2], vu_peak[2];
+    /* ecualizador */
+    int eq_open, eq_band, eq_preset, eq_db[5];
 } UiState;
 
 #define LIB_ROWS 6

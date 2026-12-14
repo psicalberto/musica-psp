@@ -1,5 +1,5 @@
 TARGET = musicapsp
-OBJS = main.o ui.o library.o dec_mp3.o dec_mp3sw.o dec_ogg.o dec_flac.o
+OBJS = main.o ui.o library.o dsp.o dec_mp3.o dec_mp3sw.o dec_ogg.o dec_flac.o
 SDL_LIBS = $(filter-out -lSDL2main -pthread,$(shell psp-pkg-config --libs SDL2_ttf sdl2)) -lpthread
 LIBS = -lFLAC -lvorbisfile -lvorbis -logg -lmpg123 $(SDL_LIBS) -lpspmp3 -lpspaudio -lpsppower -lm
 BUILD_PRX = 1
