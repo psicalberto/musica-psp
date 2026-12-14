@@ -17,7 +17,9 @@ static int sw_open(const char *path, int *rate, int *chans, int *kbps) {
     if (!inited) { mpg123_init(); inited = 1; }
     mh = mpg123_new(NULL, NULL);
     if (!mh) return -1;
-    mpg123_param(mh, MPG123_FLAGS, MPG123_QUIET, 0);
+    /* FUZZY: saltar estimando el byte (exacto en CBR, por la tabla Xing en VBR) en vez de
+       recorrer cuadro a cuadro, que en temas largos tardaba varios segundos */
+    mpg123_param(mh, MPG123_FLAGS, MPG123_QUIET | MPG123_FUZZY, 0);
     if (mpg123_open(mh, path) != MPG123_OK) { sw_close(); return -1; }
     long r; int ch, enc;
     if (mpg123_getformat(mh, &r, &ch, &enc) != MPG123_OK) { sw_close(); return -1; }

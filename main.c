@@ -275,6 +275,7 @@ static int play_track(int i, int start, int start_paused) {
                     d = &dec_mp3sw;
                     if (dec_len <= 0) dec_len = len;
                     g_len = dec_len;
+                    g_pos = start;   /* mientras salta, la pantalla ya muestra el segundo */
                     sk = d->seek(start);
                     logmsg("mp3: salto por software a %d s: %s", start, sk == 0 ? "ok" : "fallo, desde el inicio");
                 } else {

@@ -538,7 +538,8 @@ static void draw_library(const UiState *s) {
     txt(f9, "Hecho por", 16, 140, DIM, 90, 0);
     txt(f9, "Luis Alberto", 16, 152, GREY, 90, 0);
     txt(f9, "Pino Contreras", 16, 164, GREY, 90, 0);
-    txt(f9, "github.com/psicalberto", 16, 178, DIM, 90, 0);
+    txt(f9, "github.com/", 16, 176, DIM, 90, 0);
+    txt(f9, "psicalberto", 16, 188, DIM, 90, 0);
     char cnt[32]; snprintf(cnt, sizeof cnt, "%d canciones", s->ntracks);
     txt(f9, cnt, 16, 204, DIM, 0, 0);
     /* lista */
