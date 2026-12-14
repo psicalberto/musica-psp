@@ -1,4 +1,4 @@
-/* Musica PSP v0.8 - reproductor de musica para PSP con interfaz grafica
+/* Musica PSP v0.8.1 - reproductor de musica para PSP con interfaz grafica
  * MP3 (Media Engine o mpg123), OGG Vorbis y FLAC; estilos Hi-Fi, casete y vinilo. */
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
@@ -111,7 +111,7 @@ static void luz(int on) {
     int r = on ? luz_encender() : luz_apagar();
     g_luz_off = !on;
     static int nl = 0;
-    if (nl++ < 6) logmsg(on ? "luz encendida (brillo restaurado %d)" : "luz apagada (brillo leido %d)", r);
+    if (!(on && r < 0) && nl++ < 10) logmsg(on ? "luz encendida (brillo restaurado %d)" : "luz apagada (brillo leido %d)", r);
 }
 
 /* ---------- salida con HOME ---------- */
@@ -126,7 +126,13 @@ static int power_cb(int unk, int flags, void *arg) {
         else { g_wake_track = g_cur; g_wake_pos = g_pos; g_wake_paused = g_paused; }
         g_susp = 1;
     }
-    if (flags & (PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE)) g_woke = 1;
+    if (flags & (PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE)) {
+        if (!g_susp) {   /* se perdio el aviso de dormir: retomar lo que sonaba ahora */
+            g_wake_track = g_cur; g_wake_pos = g_pos; g_wake_paused = g_paused;
+            g_susp = 1;
+        }
+        g_woke = 1;
+    }
     return 0;
 }
 static int cb_thread(SceSize a, void *p) {
@@ -257,9 +263,32 @@ static int play_track(int i, int start, int start_paused) {
         g_len = dec_len; g_bits = dec_bits; g_srate = dec_src_rate;
         QLOCK(); g_cur = i; g_pos = 0; QUNLOCK();
         /* continuar donde se quedo */
-        if (start > 0 && d->seek && (dec_len <= 0 || start < dec_len - 1) && d->seek(start) == 0) {   /* -2: volvio al inicio */
-            played = (long)start * rate; g_pos = start;
+        if (start > 0 && d->seek && (dec_len <= 0 || start < dec_len - 1)) {
+            int sk = d->seek(start);   /* -2: volvio al inicio */
+            if (sk != 0 && d == &dec_mp3) {
+                /* en la PSP real el Media Engine a veces no puede empezar a mitad del archivo:
+                   esta cancion sigue por software (mpg123 salta al segundo exacto); las
+                   siguientes vuelven al Media Engine */
+                int len = dec_len, r2 = 0, c2 = 0, k2 = 0;
+                d->close();
+                if (dec_mp3sw.open(tracks[i], &r2, &c2, &k2) == 0 && r2 == rate) {
+                    d = &dec_mp3sw;
+                    if (dec_len <= 0) dec_len = len;
+                    g_len = dec_len;
+                    sk = d->seek(start);
+                    logmsg("mp3: salto por software a %d s: %s", start, sk == 0 ? "ok" : "fallo, desde el inicio");
+                } else {
+                    if (r2 > 0) dec_mp3sw.close();
+                    dec_len = len;
+                    int e = d->open(tracks[i], &rate, &ch, &kbps);   /* volver al Media Engine, desde el inicio */
+                    logmsg("mp3: sin salto por software; Media Engine desde el inicio: %d", e);
+                    sk = -1;
+                    if (e < 0) { d = NULL; }
+                }
+            }
+            if (sk == 0) { played = (long)start * rate; g_pos = start; }
         }
+        if (!d) { while (sceAudioSRCChRelease() < 0) sceKernelDelayThread(1000); return 1; }
         if (start_paused) g_paused = 1;
         while (g_running) {
             if (g_req >= 0 || g_stop) { result = 0; break; }
@@ -494,7 +523,7 @@ int main(int argc, char *argv[]) {
                 if (g_wake_track >= 0 && g_req < 0 && (g_cur < 0 || g_cur == g_wake_track)) {
                     g_req_pos = g_wake_pos; g_req_paused = g_wake_paused; g_req = g_wake_track;
                 }
-                g_susp = 0; g_woke = 0; g_pwr_flags = 0;
+                g_susp = 0; g_woke = 0; g_pwr_flags = 0; g_wake_track = -1;
                 QUNLOCK();
                 t_woke = 0; susp_ticks = 0; susp_saved = 0;
             }
