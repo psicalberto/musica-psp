@@ -81,8 +81,8 @@ static int fill(void) {
     return sceMp3NotifyAddStreamData(h, r) < 0 ? -1 : r;
 }
 /* (re)abre el Media Engine con el audio desde el byte 'from' */
-static int me_fill;
-static long long got;   /* muestras entregadas desde el principio (para el registro) */   /* bytes del primer relleno (para el registro) */
+static int me_fill;      /* bytes del primer relleno (para el registro) */
+static long long got;    /* muestras entregadas desde el principio (para el registro) */
 static int me_start(int from) {
     if (h >= 0) { sceMp3ReleaseMp3Handle(h); h = -1; sceKernelDelayThread(1000); }
     SceMp3InitArg a;
