@@ -10,13 +10,16 @@ typedef struct {
     /* llena 'frames' cuadros estereo intercalados; devuelve los escritos (menos = fin) */
     int (*read)(short *out, int frames);
     void (*close)(void);
-    /* salta al segundo 'sec' desde el principio; 0 si pudo */
+    /* salta al segundo 'sec' desde el principio; 0 si pudo, -1 si no (sigue donde iba),
+     * -2 si no pudo y la cancion volvio al principio */
     int (*seek)(int sec);
 } Decoder;
 
 extern const Decoder dec_mp3, dec_mp3sw, dec_ogg, dec_flac;
 /* datos extra que rellena open(): duracion (s), bits y frecuencia originales (FLAC) */
 extern int dec_len, dec_bits, dec_src_rate;
+/* registro en log.txt (main.c) */
+void logmsg(const char *fmt, ...);
 
 /* copia k cuadros de 'in' (mono o estereo) a 'out' estereo */
 static inline void to_stereo(short *out, const short *in, int k, int ch) {

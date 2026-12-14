@@ -65,7 +65,7 @@ int dec_len, dec_bits, dec_src_rate;
 
 /* ---------- registro de arranque (log.txt en la carpeta de la app) ---------- */
 static char g_logpath[300] = "ms0:/PSP/GAME/MusicaPSP/log.txt";
-static void logmsg(const char *fmt, ...) {
+void logmsg(const char *fmt, ...) {
     char b[300];
     va_list ap; va_start(ap, fmt);
     int n = vsnprintf(b, sizeof b - 2, fmt, ap);
@@ -212,7 +212,7 @@ static int play_track(int i, int start, int start_paused) {
         g_len = dec_len; g_bits = dec_bits; g_srate = dec_src_rate;
         QLOCK(); g_cur = i; g_pos = 0; g_seek = 0; QUNLOCK();   /* un salto pedido para la anterior no vale */
         /* continuar donde se quedo */
-        if (start > 0 && d->seek && (dec_len <= 0 || start < dec_len - 1) && d->seek(start) == 0) {
+        if (start > 0 && d->seek && (dec_len <= 0 || start < dec_len - 1) && d->seek(start) == 0) {   /* -2: volvio al inicio */
             played = (long)start * rate; g_pos = start;
         }
         if (start_paused) g_paused = 1;
@@ -222,7 +222,11 @@ static int play_track(int i, int start, int start_paused) {
                 QLOCK(); int t = (int)(played / rate) + g_seek; g_seek = 0; QUNLOCK();
                 if (t < 0) t = 0;
                 if (dec_len > 0 && t >= dec_len) { result = 1; break; }   /* pasado el final: siguiente */
-                if (d->seek && d->seek(t) == 0) { played = (long)t * rate; g_pos = t; dsp_reset(); }
+                if (d->seek) {
+                    int sr = d->seek(t);
+                    if (sr == 0) { played = (long)t * rate; g_pos = t; dsp_reset(); }
+                    else if (sr == -2) { played = 0; g_pos = 0; dsp_reset(); }   /* no pudo saltar: sigue desde el inicio */
+                }
             }
             /* salvaguarda: si el decodificador no avisa del final, no sonar en silencio sin fin */
             if (dec_len > 0 && played / rate > dec_len + dec_len / 2 + 10) break;
