@@ -1,0 +1,22 @@
+/* Interfaz comun de decodificadores: todos entregan audio estereo de 16 bits. */
+#ifndef DECODER_H
+#define DECODER_H
+
+typedef struct {
+    const char *name;      /* "MP3", "OGG", "FLAC" */
+    int cpu_mhz;           /* velocidad de CPU suficiente para este formato */
+    /* abre el archivo; devuelve <0 si no puede */
+    int (*open)(const char *path, int *rate, int *chans, int *kbps);
+    /* llena 'frames' cuadros estereo intercalados; devuelve los escritos (menos = fin) */
+    int (*read)(short *out, int frames);
+    void (*close)(void);
+} Decoder;
+
+extern const Decoder dec_mp3, dec_ogg, dec_flac;
+
+/* copia k cuadros de 'in' (mono o estereo) a 'out' estereo */
+static inline void to_stereo(short *out, const short *in, int k, int ch) {
+    if (ch == 2) { for (int i = 0; i < 2 * k; i++) out[i] = in[i]; }
+    else for (int i = 0; i < k; i++) out[2 * i] = out[2 * i + 1] = in[i];
+}
+#endif

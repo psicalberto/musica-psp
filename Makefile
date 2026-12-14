@@ -1,6 +1,6 @@
 TARGET = musicapsp
-OBJS = main.o
-LIBS = -lpspaudio -lpspmp3
+OBJS = main.o dec_mp3.o dec_ogg.o dec_flac.o
+LIBS = -lFLAC -lvorbisidec -logg -lpspaudio -lpspmp3 -lpsppower -lm
 BUILD_PRX = 1
 CFLAGS = -O2 -Wall
 ASFLAGS = $(CFLAGS)
