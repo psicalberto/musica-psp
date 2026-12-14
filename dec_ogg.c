@@ -1,6 +1,6 @@
-/* OGG Vorbis por software (Tremor, decodificador en enteros) */
+/* OGG Vorbis por software (libvorbisfile; Tremor de pspdev da audio corrupto) */
 #include <stdio.h>
-#include <tremor/ivorbisfile.h>
+#include <vorbis/vorbisfile.h>
 #include "decoder.h"
 
 static OggVorbis_File vf;
@@ -26,7 +26,7 @@ static int ogg_read(short *out, int frames) {
         int want = (frames - w) * och * 2;
         if (want > (int)sizeof tmp) want = sizeof tmp;
         int bs;
-        long r = ov_read(&vf, (char *)tmp, want, &bs);
+        long r = ov_read(&vf, (char *)tmp, want, 0, 2, 1, &bs);
         if (r == OV_HOLE) continue;   /* hueco en el archivo: seguir */
         if (r <= 0) break;            /* fin o error */
         int k = r / (2 * och);

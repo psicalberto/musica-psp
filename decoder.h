@@ -12,7 +12,7 @@ typedef struct {
     void (*close)(void);
 } Decoder;
 
-extern const Decoder dec_mp3, dec_ogg, dec_flac;
+extern const Decoder dec_mp3, dec_mp3sw, dec_ogg, dec_flac;
 
 /* copia k cuadros de 'in' (mono o estereo) a 'out' estereo */
 static inline void to_stereo(short *out, const short *in, int k, int ch) {

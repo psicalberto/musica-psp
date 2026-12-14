@@ -92,16 +92,37 @@ static int play_track(int i) {
     int rate = 0, ch = 0, kbps = 0;
     if (!d) return 1;
     set_cpu(d->cpu_mhz);
-    if (d->open(tracks[i], &rate, &ch, &kbps) < 0) return 1;
+    if (d->open(tracks[i], &rate, &ch, &kbps) < 0) {
+        if (d != &dec_mp3) return 1;
+        d = &dec_mp3sw;   /* el Media Engine no lo acepta: por software */
+        set_cpu(d->cpu_mhz);
+        if (d->open(tracks[i], &rate, &ch, &kbps) < 0) return 1;
+    }
     int result = 1, cur = 0;
     long played = 0;
+#ifdef DEBUGLOG
+    char dp[64]; snprintf(dp, sizeof dp, "ms0:/dbg_%s.raw", d->name);
+    SceUID dbg = sceIoOpen(dp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    SceUID lg = sceIoOpen("ms0:/dbg_log.txt", PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+    unsigned tmax = 0, tsum = 0, nb = 0, slow = 0, firstslow = 0;
+#endif
     if (sceAudioSRCChReserve(BLOCK, rate, 2) >= 0) {
         g_rate = rate; g_chans = ch; g_kbps = kbps; g_fmt = d->name;
         g_cur = i; g_pos = 0;
         while (g_running) {
             if (g_req >= 0 || g_stop) { result = 0; break; }
             if (g_paused) { sceKernelDelayThread(20000); continue; }
+#ifdef DEBUGLOG
+            unsigned t0 = sceKernelGetSystemTimeLow();
+#endif
             int n = d->read(outbuf[cur], BLOCK);
+#ifdef DEBUGLOG
+            unsigned dt = sceKernelGetSystemTimeLow() - t0;
+            if (dt > tmax) tmax = dt;
+            tsum += dt; nb++;
+            if (dt > (unsigned)(BLOCK * 1000000 / rate)) { slow++; if (!firstslow) firstslow = nb; }
+            if (dbg >= 0 && played < rate * 3 && n > 0) sceIoWrite(dbg, outbuf[cur], n * 4);
+#endif
             if (n <= 0) break;
             if (n < BLOCK) memset(outbuf[cur] + 2 * n, 0, (BLOCK - n) * 4);
             sceAudioSRCOutputBlocking(g_vol, outbuf[cur]);
@@ -112,6 +133,15 @@ static int play_track(int i) {
         }
         while (sceAudioSRCChRelease() < 0) sceKernelDelayThread(1000);
     }
+#ifdef DEBUGLOG
+    if (lg >= 0) {
+        char b[256];
+        int l = snprintf(b, sizeof b, "%s %s rate=%d ch=%d kbps=%d bloques=%u media=%uus max=%uus presupuesto=%dus lentos=%u (primero en bloque %u)\n",
+            d->name, base(tracks[i]), rate, ch, kbps, nb, nb ? tsum / nb : 0, tmax, rate ? BLOCK * 1000000 / rate : 0, slow, firstslow);
+        sceIoWrite(lg, b, l); sceIoClose(lg);
+    }
+    if (dbg >= 0) sceIoClose(dbg);
+#endif
     d->close();
     return result;
 }
@@ -198,6 +228,13 @@ int main(int argc, char *argv[]) {
     sceKernelStartThread(at, 0, 0);
 
     int sel = 0, top = 0, frame = 0;
+#ifdef DEBUGLOG
+    for (int i = 0; i < ntracks && g_running; i++) {
+        sel = i; g_req = i;
+        for (int f = 0; f < 240 && g_running; f++) { sceDisplayWaitVblankStart(); if (f % 15 == 0) draw(sel, 0); }
+    }
+    g_stop = 1; sceKernelDelayThread(500000); g_running = 0;
+#endif
     unsigned old = 0;
     SceCtrlData pad;
     while (g_running) {
