@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "ui.h"
+#include "library.h"
 
 #define W 480
 #define H 272
@@ -112,16 +113,6 @@ static void ic_shuffle(int cx, int cy, Uint32 c) {
     filledTrigonRGBA(R, cx + 4, cy - 8, cx + 8, cy - 5, cx + 4, cy - 2, RGB(c));
     filledTrigonRGBA(R, cx + 4, cy + 2, cx + 8, cy + 5, cx + 4, cy + 8, RGB(c));
 }
-static void ic_repeat(int cx, int cy, Uint32 c) {
-    roundedRectangleRGBA(R, cx - 7, cy - 5, cx + 7, cy + 5, 3, RGB(c));
-    roundedRectangleRGBA(R, cx - 6, cy - 4, cx + 6, cy + 4, 3, RGB(c));
-    filledTrigonRGBA(R, cx + 1, cy - 8, cx + 5, cy - 5, cx + 1, cy - 2, RGB(c));
-}
-static void ic_speaker(int x, int y, Uint32 c) {
-    rect(x, y + 3, 3, 4, c);
-    filledTrigonRGBA(R, x + 2, y + 5, x + 7, y, x + 7, y + 10, RGB(c));
-    arcRGBA(R, x + 7, y + 5, 4, -50, 50, RGB(c));
-}
 static void ic_battery(int x, int y, int pct, Uint32 c) {
     rrect_o(x, y, 15, 8, 1, c);
     rect(x + 15, y + 2, 2, 4, c);
@@ -130,7 +121,7 @@ static void ic_battery(int x, int y, int pct, Uint32 c) {
 }
 /* boton de la PSP + etiqueta; devuelve x siguiente */
 enum { B_CIRCLE, B_CROSS, B_TRI, B_SQUARE, B_TEXT, B_UPDOWN, B_LEFTRIGHT };
-static int hint(int x, int y, int b, const char *key, const char *label, Uint32 c) {
+static int glyph(int x, int y, int b, const char *key, Uint32 c) {
     int cy = y + 6;
     switch (b) {
     case B_CIRCLE: ring(x + 4, cy, 4, c); x += 11; break;
@@ -141,31 +132,18 @@ static int hint(int x, int y, int b, const char *key, const char *label, Uint32 
     case B_LEFTRIGHT: filledTrigonRGBA(R, x + 5, cy - 4, x + 5, cy + 4, x, cy, RGB(c)); filledTrigonRGBA(R, x + 8, cy - 4, x + 8, cy + 4, x + 13, cy, RGB(c)); x += 17; break;
     default: x += txt(b8, key, x, y, c, 0, 0) + 4; break;
     }
+    return x;
+}
+static int hint(int x, int y, int b, const char *key, const char *label, Uint32 c) {
+    x = glyph(x, y, b, key, c);
     return x + txt(f8, label, x, y, c, 0, 0) + 10;
 }
 
 /* ---------- utilidades de pista ---------- */
-static void track_info(const char *path, char *title, int tn, char *artist, int an, char *album, int bn) {
-    const char *b = strrchr(path, '/'); b = b ? b + 1 : path;
-    const char *p = b;
-    while (*p >= '0' && *p <= '9') p++;
-    if (p != b) while (*p == ' ' || *p == '-' || *p == '.' || *p == '_') p++;
-    if (!*p) p = b;
-    snprintf(title, tn, "%s", p);
-    char *e = strrchr(title, '.'); if (e) *e = 0;
-    /* carpetas bajo MUSIC: Artista/Album/archivo */
-    const char *m = strstr(path, "/MUSIC/");
-    const char *rel = m ? m + 7 : path;
-    char d1[96] = "", d2[96] = "";
-    const char *s1 = strchr(rel, '/');
-    if (s1) {
-        snprintf(d1, sizeof d1, "%.*s", (int)(s1 - rel), rel);
-        const char *s2 = strchr(s1 + 1, '/');
-        if (s2) snprintf(d2, sizeof d2, "%.*s", (int)(s2 - s1 - 1), s1 + 1);
-    }
-    if (d2[0]) { snprintf(artist, an, "%s", d1); snprintf(album, bn, "%s", d2); }
-    else { snprintf(artist, an, "%s", d1[0] ? "" : "Artista desconocido"); snprintf(album, bn, "%s", d1); }
-    if (!artist[0]) snprintf(artist, an, "Artista desconocido");
+static void tinfo(int i, char *title, int tn, char *artist, int an, char *album, int bn) {
+    snprintf(title, tn, "%s", lib_title(i));
+    snprintf(artist, an, "%s", lib_artist(i));
+    snprintf(album, bn, "%s", lib_album(i));
 }
 static void fmt_time(char *b, int n, int s) { if (s < 0) s = 0; snprintf(b, n, "%d:%02d", s / 60, s % 60); }
 static void fmt_khz(char *b, int n, int rate) {
@@ -190,17 +168,13 @@ static void topbar(const UiState *s, const char *left, Uint32 bg, Uint32 fg, Uin
     rect(0, 0, W, 22, bg);
     if (line) rect(0, 22, W, 1, line);
     char b[64];
-    int x = 14 + txt(b10, left, 14, 4, strong, 0, 0);
-    if (s->cur >= 0 && s->screen == SCREEN_PLAYING) { snprintf(b, sizeof b, "  ·  %d / %d", s->cur + 1, s->ntracks); txt(f10, b, x, 4, fg, 0, 0); }
+    int x = 14 + txt(b10, left, 14, 4, strong, 300, 0);
+    if (s->cur >= 0 && s->screen == SCREEN_PLAYING && s->qlen > 0) { snprintf(b, sizeof b, "  ·  %d / %d", s->qpos + 1, s->qlen); txt(f10, b, x, 4, fg, 0, 0); }
     snprintf(b, sizeof b, "%d%%", s->battery < 0 ? 100 : s->battery);
     int rx = W - 14 - txtw(f10, b);
     txt(f10, b, rx, 4, fg, 0, 0);
     ic_battery(rx - 22, 7, s->battery, fg);
-    snprintf(b, sizeof b, "%d%%", s->vol_pct);
-    int vx = rx - 34 - txtw(f10, b);
-    txt(f10, b, vx, 4, fg, 0, 0);
-    ic_speaker(vx - 15, 6, fg);
-    if (s->shuffle) ic_shuffle(vx - 34, 11, ACCENT);
+    if (s->shuffle) ic_shuffle(rx - 40, 11, ACCENT);
 }
 static void nothing_playing(Uint32 fg) {
     txt(b10, "Nada sonando", W / 2, 110, fg, 0, 2);
@@ -255,7 +229,12 @@ static void transport(const UiState *s, int x, int cy, Uint32 fg, Uint32 dim, Ui
     disc(x + 88, cy, 18, btn);
     if (s->paused) ic_play(x + 88, cy, 13, btnfg); else ic_pause(x + 88, cy, 13, btnfg);
     ic_next(x + 128, cy, 13, fg, 1);
-    ic_repeat(x + 164, cy, dim);
+    /* boton de la PSP que controla cada uno */
+    int gy = cy + 21;
+    glyph(x + 8, gy, B_TRI, NULL, dim);
+    glyph(x + 48 - txtw(b8, "L") / 2, gy, B_TEXT, "L", dim);
+    glyph(x + 84, gy, B_CIRCLE, NULL, dim);
+    glyph(x + 128 - txtw(b8, "R") / 2, gy, B_TEXT, "R", dim);
 }
 static void bottom_hints(int y, Uint32 bg, Uint32 line, Uint32 c) {
     rect(0, y, W, H - y, bg);
@@ -263,9 +242,8 @@ static void bottom_hints(int y, Uint32 bg, Uint32 line, Uint32 c) {
     int x = 10; y += 4;
     x = hint(x, y, B_CIRCLE, NULL, "Pausa", c);
     x = hint(x, y, B_TEXT, "L/R", "Pista", c);
-    x = hint(x, y, B_LEFTRIGHT, NULL, "Volumen", c);
     x = hint(x, y, B_TRI, NULL, "Aleatorio", c);
-    x = hint(x, y, B_TEXT, "SELECT", "Estilo", c);
+    x = hint(x, y, B_UPDOWN, NULL, "Estilo", c);
     hint(x, y, B_TEXT, "START", "Biblioteca", c);
 }
 static void draw_hifi(const UiState *s) {
@@ -273,7 +251,7 @@ static void draw_hifi(const UiState *s) {
     topbar(s, "Ahora suena", BG, GREY, TEXT, LINE);
     if (s->cur < 0) { nothing_playing(GREY); bottom_hints(252, BG, LINE, DIM); return; }
     char t[128], ar[96], al[96];
-    track_info(s->tracks[s->cur], t, sizeof t, ar, sizeof ar, al, sizeof al);
+    tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
     cover_art(18, 36, 165, al[0] ? al : t);
     int x = 203, w = W - x - 18;
     meta_badges(s, x, 36);
@@ -281,7 +259,7 @@ static void draw_hifi(const UiState *s) {
     txt(f12, ar, x, 86, LIGHT, w, 0);
     txt(f10, al, x, 104, GREY, w, 0);
     progress(s, x, 130, w, CARDB, ACCENT, 0xffffff, GREY);
-    transport(s, x + (w - 176) / 2, 175, TEXT, GREY, TEXT, BG);
+    transport(s, x + (w - 140) / 2, 175, TEXT, GREY, TEXT, BG);
     bottom_hints(252, BG, LINE, DIM);
 }
 
@@ -302,7 +280,7 @@ static void draw_casete(const UiState *s) {
     topbar(s, "Cinta", C_BG, C_GREY, C_LABEL, 0);
     char t[128], ar[96], al[96];
     int playing = s->cur >= 0;
-    if (playing) track_info(s->tracks[s->cur], t, sizeof t, ar, sizeof ar, al, sizeof al);
+    if (playing) tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
     else { snprintf(t, sizeof t, "Cinta vacía"); ar[0] = al[0] = 0; }
 
     int X = 70, Y = 28;
@@ -383,7 +361,7 @@ static void draw_vinilo(const UiState *s) {
     topbar(s, "Tocadiscos", BG, GREY, TEXT, LINE);
     int playing = s->cur >= 0;
     char t[128], ar[96], al[96];
-    if (playing) track_info(s->tracks[s->cur], t, sizeof t, ar, sizeof ar, al, sizeof al);
+    if (playing) tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
     int cx = 128, cy = 138, R0 = 104;
     /* plato */
     disc(cx, cy, R0 + 6, 0x1a1a1d);
@@ -429,65 +407,111 @@ static void draw_vinilo(const UiState *s) {
         else snprintf(f, sizeof f, "%s · %d kbps · %s", s->fmt, s->kbps, k);
         txt(f9, f, x, 126, ACCENT, w, 0);
         progress(s, x, 154, w, CARDB, ACCENT, 0xffffff, GREY);
-        transport(s, x + (w - 176) / 2, 200, TEXT, GREY, TEXT, BG);
+        transport(s, x + (w - 140) / 2, 200, TEXT, GREY, TEXT, BG);
     }
     bottom_hints(252, BG, LINE, DIM);
 }
 
 /* ---------- biblioteca ---------- */
+static void ic_folder(int x, int y, Uint32 c) { rrect(x, y + 3, 22, 17, 2, c); rrect(x, y, 10, 6, 2, c); }
+static void ic_chevron(int x, int cy, Uint32 c) { thickLineRGBA(R, x, cy - 4, x + 4, cy, 2, RGB(c)); thickLineRGBA(R, x + 4, cy, x, cy + 4, 2, RGB(c)); }
 static void draw_library(const UiState *s) {
     clear(BG);
-    topbar(s, "Biblioteca", BG, GREY, TEXT, LINE);
+    topbar(s, s->crumb ? s->crumb : "Biblioteca", BG, GREY, TEXT, LINE);
     /* menu lateral */
     rect(110, 23, 1, 201, LINE);
-    static const char *menu[] = { "Canciones", "Artistas", "Álbumes", "Carpetas", "Listas", "Ajustes" };
-    for (int i = 0; i < 6; i++) {
-        int y = 31 + i * 24;
-        if (i == 0) { rrect(6, y, 98, 21, 5, SELBG); rect(6, y + 2, 2, 17, ACCENT); }
-        txt(i == 0 ? b10 : f10, menu[i], 16, y + 3, i == 0 ? 0xffffff : (i < 4 ? GREY : 0x5c5c63), 0, 0);
+    static const char *menu[VIEW_COUNT] = { "Canciones", "Artistas", "Álbumes", "Carpetas" };
+    for (int i = 0; i < VIEW_COUNT; i++) {
+        int y = 31 + i * 26, on = i == s->view;
+        if (on) {
+            rrect(6, y, 98, 22, 5, s->menu_focus ? 0x2a2a30 : SELBG);
+            rect(6, y + 2, 2, 18, ACCENT);
+            if (s->menu_focus) rrect_o(6, y, 98, 22, 5, ACCENT);
+        }
+        txt(on ? b10 : f10, menu[i], 16, y + 4, on ? 0xffffff : GREY, 0, 0);
     }
     char cnt[32]; snprintf(cnt, sizeof cnt, "%d canciones", s->ntracks);
     txt(f8, cnt, 16, 205, DIM, 0, 0);
     /* lista */
+    if (s->nitems == 0) txt(f10, s->ntracks ? "Carpeta vacía" : "No hay canciones en MUSIC", 290, 110, GREY, 0, 2);
     for (int r = 0; r < LIB_ROWS; r++) {
         int i = s->top + r;
-        if (i >= s->ntracks) break;
-        int y = 28 + r * 32;
-        if (i == s->sel) rrect(118, y, W - 128, 30, 5, SELBG);
-        rrect(125, y + 4, 22, 22, 3, fmt_color(s->tracks[i]));
-        if (i == s->cur) { if (s->paused) ic_pause(136, y + 15, 9, 0x140a02); else ic_play(136, y + 15, 9, 0x140a02); }
-        char t[128], ar[96], al[96];
-        track_info(s->tracks[i], t, sizeof t, ar, sizeof ar, al, sizeof al);
-        txt(b10, t, 155, y + 1, i == s->cur ? ACCENT : TEXT, W - 155 - 60, 0);
-        char sub[200]; snprintf(sub, sizeof sub, "%s%s%s", ar, al[0] ? " · " : "", al);
-        txt(f8, sub, 155, y + 16, GREY, W - 155 - 60, 0);
-        const char *e = ext_name(s->tracks[i]);
-        int ew = txtw(b8, e) + 8;
-        rrect_o(W - 16 - ew, y + 9, ew, 13, 2, 0x3a3a40);
-        txt(b8, e, W - 16 - ew + 4, y + 10, LIGHT, 0, 0);
+        if (i >= s->nitems) break;
+        const LibItem *it = &s->items[i];
+        int y = 28 + r * 32, sel = i == s->sel && !s->menu_focus;
+        if (i == s->sel) rrect(118, y, W - 128, 30, 5, sel ? SELBG : 0x141416);
+        char sub[200];
+        int tx = 155, tw = W - 155 - 60;
+        Uint32 tc = TEXT;
+        switch (it->type) {
+        case IT_TRACK: {
+            rrect(125, y + 4, 22, 22, 3, fmt_color(s->tracks[it->track]));
+            if (it->track == s->cur) { if (s->paused) ic_pause(136, y + 15, 9, 0x140a02); else ic_play(136, y + 15, 9, 0x140a02); tc = ACCENT; }
+            const char *ar = lib_artist(it->track), *al = lib_album(it->track);
+            if (s->view == VIEW_ARTISTS) snprintf(sub, sizeof sub, "%s", al[0] ? al : ar);
+            else if (s->view == VIEW_ALBUMS) snprintf(sub, sizeof sub, "%s", ar);
+            else snprintf(sub, sizeof sub, "%s%s%s", ar, al[0] ? " · " : "", al);
+            const char *e = ext_name(s->tracks[it->track]);
+            int ew = txtw(b8, e) + 8;
+            rrect_o(W - 16 - ew, y + 9, ew, 13, 2, 0x3a3a40);
+            txt(b8, e, W - 16 - ew + 4, y + 10, LIGHT, 0, 0);
+            break; }
+        case IT_ARTIST: {
+            disc(136, y + 15, 11, 0x2a2a30);
+            /* inicial con espacios: texturas de 1 letra muy estrecha salen corruptas en la PSP */
+            char ini[12] = " ";
+            int l = (it->label[0] & 0x80) ? ((it->label[0] & 0xE0) == 0xC0 ? 2 : 3) : 1;
+            memcpy(ini + 1, it->label, l);
+            ini[1 + l] = ' '; ini[2 + l] = 0;
+            txt(b10, ini, 136, y + 6, LIGHT, 0, 2);
+            snprintf(sub, sizeof sub, "%d %s", it->count, it->count == 1 ? "canción" : "canciones");
+            tw = W - 155 - 30; ic_chevron(W - 24, y + 15, GREY);
+            break; }
+        case IT_ALBUM: {
+            rrect(125, y + 4, 22, 22, 3, CARD); rrect_o(125, y + 4, 22, 22, 3, CARDB);
+            disc(136, y + 15, 8, 0x111113); disc(136, y + 15, 3, ACCENT);
+            snprintf(sub, sizeof sub, "%s · %d %s", lib_artist(it->track), it->count, it->count == 1 ? "canción" : "canciones");
+            tw = W - 155 - 30; ic_chevron(W - 24, y + 15, GREY);
+            break; }
+        default: {
+            ic_folder(125, y + 5, 0xe5c07b);
+            snprintf(sub, sizeof sub, "%d %s", it->count, it->count == 1 ? "canción" : "canciones");
+            tw = W - 155 - 30; ic_chevron(W - 24, y + 15, GREY);
+            break; }
+        }
+        txt(b10, it->label, tx, y + 1, tc, tw, 0);
+        txt(f8, sub, tx, y + 16, GREY, tw, 0);
     }
     /* barra de reproduccion mini */
     rect(0, 224, W, 28, 0x121214);
     rect(0, 224, W, 1, LINE);
     if (s->cur >= 0) {
-        char t[128], ar[96], al[96];
-        track_info(s->tracks[s->cur], t, sizeof t, ar, sizeof ar, al, sizeof al);
         rrect(14, 229, 18, 18, 3, fmt_color(s->tracks[s->cur]));
-        int x = 40 + txt(b9, t, 40, 231, TEXT, 150, 0) + 8;
-        x += txt(f8, ar, x, 232, GREY, 90, 0) + 10;
+        if (s->paused) ic_pause(23, 238, 8, 0x140a02); else ic_play(23, 238, 8, 0x140a02);
+        int x = 40 + txt(b9, lib_title(s->cur), 40, 231, TEXT, 150, 0) + 8;
+        x += txt(f8, lib_artist(s->cur), x, 232, GREY, 90, 0) + 10;
         float p = s->len > 0 ? (float)s->pos / s->len : 0; if (p > 1) p = 1;
         int bw = W - 60 - x;
         if (bw > 20) { rrect(x, 237, bw, 2, 1, CARDB); rrect(x, 237, (int)(bw * p) + 1, 2, 1, ACCENT); }
         char a[16]; fmt_time(a, sizeof a, s->pos);
         txt(f8, a, W - 14, 231, GREY, 0, 1);
     } else txt(f8, "Elige una canción y pulsa X", 14, 232, GREY, 0, 0);
-    /* ayuda */
-    int x = 12, y = 256;
-    x = hint(x, y, B_CROSS, NULL, "Reproducir", DIM);
-    x = hint(x, y, B_UPDOWN, NULL, "Elegir", DIM);
-    x = hint(x, y, B_TEXT, "L/R", "Página", DIM);
-    x = hint(x, y, B_SQUARE, NULL, "Parar", DIM);
-    hint(x, y, B_TEXT, "START", "Ahora suena", DIM);
+    /* ayuda segun donde este el cursor */
+    int x = 10, y = 256;
+    if (s->menu_focus) {
+        x = hint(x, y, B_UPDOWN, NULL, "Elegir vista", DIM);
+        x = hint(x, y, B_LEFTRIGHT, NULL, "Ir a la lista", DIM);
+        x = hint(x, y, B_TRI, NULL, "Aleatorio", DIM);
+        hint(x, y, B_TEXT, "START", "Ahora suena", DIM);
+    } else {
+        int track = s->nitems > 0 && s->items[s->sel].type == IT_TRACK;
+        x = hint(x, y, B_CROSS, NULL, track ? "Reproducir" : "Abrir", DIM);
+        x = hint(x, y, B_CIRCLE, NULL, "Atrás", DIM);
+        x = hint(x, y, B_LEFTRIGHT, NULL, "Menú", DIM);
+        x = hint(x, y, B_TEXT, "L/R", "Página", DIM);
+        x = hint(x, y, B_SQUARE, NULL, "Parar", DIM);
+        hint(x, y, B_TEXT, "START", "Ahora suena", DIM);
+    }
 }
 
 /* Cada fuente se lee UNA vez a memoria y todos sus tamanos salen de ahi.

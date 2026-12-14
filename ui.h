@@ -1,6 +1,7 @@
 #ifndef UI_H
 #define UI_H
 #include <SDL2/SDL.h>
+#include "library.h"
 
 enum { STYLE_HIFI, STYLE_CASETE, STYLE_VINILO, STYLE_COUNT };
 enum { SCREEN_LIBRARY, SCREEN_PLAYING };
@@ -8,11 +9,16 @@ enum { SCREEN_LIBRARY, SCREEN_PLAYING };
 typedef struct {
     char (*tracks)[256];
     int ntracks, sel, top, cur;
-    int paused, shuffle, vol_pct, battery;
+    int paused, shuffle, battery;
     int pos, len;                 /* segundos */
     const char *fmt;
     int kbps, rate, src_rate, bits, chans;
     int style, screen;
+    /* biblioteca */
+    const LibItem *items;
+    int nitems, view, menu_focus;
+    const char *crumb;
+    int qpos, qlen;
 } UiState;
 
 #define LIB_ROWS 6

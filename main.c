@@ -18,6 +18,7 @@
 #include <strings.h>
 #include "decoder.h"
 #include "ui.h"
+#include "library.h"
 #ifdef SHOTS
 #include <pspdisplay.h>
 static void shot(const char *name) {
@@ -32,7 +33,7 @@ static void shot(const char *name) {
 }
 #endif
 
-PSP_MODULE_INFO("MusicaPSP", 0, 0, 4);
+PSP_MODULE_INFO("MusicaPSP", 0, 0, 5);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(16384); /* fija: dejar memoria libre para ARK-4, codecs e hilos */
 
@@ -44,7 +45,11 @@ static int ntracks = 0;
 
 static volatile int g_running = 1;
 static volatile int g_req = -1, g_stop = 0, g_cur = -1, g_paused = 0, g_shuffle = 0;
-static volatile int g_vol = PSP_AUDIO_VOLUME_MAX * 7 / 10;
+/* volumen: siempre al maximo; se regula con los botones de volumen de la PSP */
+static const int g_vol = PSP_AUDIO_VOLUME_MAX;
+/* cola de reproduccion: indices de canciones */
+static int *g_queue;
+static volatile int g_qlen = 0, g_qpos = 0;
 static volatile int g_pos = 0, g_len = 0, g_rate = 0, g_kbps = 0, g_chans = 0, g_bits = 0, g_srate = 0;
 static volatile const char *g_fmt = "";
 int dec_len, dec_bits, dec_src_rate;
@@ -167,14 +172,21 @@ static int play_track(int i) {
     d->close();
     return result;
 }
-static int next_of(int i) { return g_shuffle ? rand() % ntracks : (i + 1) % ntracks; }
+/* avanza en la cola (dir +1 / -1) y devuelve la cancion; -1 si la cola esta vacia */
+static int q_step(int dir) {
+    int n = g_qlen;
+    if (n <= 0) return -1;
+    int p = (g_shuffle && dir > 0 && n > 1) ? rand() % n : (g_qpos + dir + n) % n;
+    g_qpos = p;
+    return g_queue[p];
+}
 static int audio_thread(SceSize a, void *p) {
     while (g_running) {
         int r = g_req;
         if (r >= 0) {
             g_req = -1; g_paused = 0;
             int fin = play_track(r);
-            if (fin && g_running && g_req < 0 && !g_stop) g_req = next_of(r);
+            if (fin && g_running && g_req < 0 && !g_stop) g_req = q_step(+1);
         } else sceKernelDelayThread(20000);
         if (g_stop) { g_stop = 0; g_req = -1; }
         if (g_req < 0) g_cur = -1;
@@ -198,7 +210,7 @@ int main(int argc, char *argv[]) {
 
     snprintf(g_logpath, sizeof g_logpath, "%s/log.txt", appdir);
     sceIoRemove(g_logpath);
-    logmsg("Musica PSP v0.4.1 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
+    logmsg("Musica PSP v0.5 - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
     logmsg("carpeta=%s memoria libre=%d KB", appdir, (int)(sceKernelTotalFreeMemSize() / 1024));
 
     SDL_SetMainReady();
@@ -228,6 +240,12 @@ int main(int argc, char *argv[]) {
     if (!tracks) fatal("Sin memoria para la lista de canciones", NULL);
     qsort(tracks, ntracks, PATH_LEN, cmp);
     logmsg("canciones encontradas: %d", ntracks);
+    lib_init(tracks, ntracks);
+    g_queue = malloc((ntracks ? ntracks : 1) * sizeof(int));
+    LibItem *items = malloc(MAX_TRACKS * sizeof(LibItem));
+    if (!g_queue || !items) fatal("Sin memoria para la biblioteca", NULL);
+    for (int i = 0; i < ntracks; i++) g_queue[i] = i;
+    g_qlen = ntracks;
     srand(sceKernelGetSystemTimeLow());
 
     int err = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
@@ -243,6 +261,12 @@ int main(int argc, char *argv[]) {
     memset(&st, 0, sizeof st);
     st.tracks = tracks; st.ntracks = ntracks; st.cur = -1;
     st.screen = SCREEN_LIBRARY; st.style = STYLE_HIFI;
+    LibPos pos;
+    memset(&pos, 0, sizeof pos);
+    char crumb[300];
+    int nitems = lib_build(&pos, items, MAX_TRACKS, crumb, sizeof crumb);
+    int menu_focus = 0;
+    int back_sel[16], back_top[16], depth = 0;   /* para volver con O al mismo sitio */
     unsigned old = 0, frame = 0;
     int hold = 0;
     SceCtrlData pad;
@@ -251,40 +275,85 @@ int main(int argc, char *argv[]) {
         while (SDL_PollEvent(&ev)) if (ev.type == SDL_QUIT) g_running = 0;
         sceCtrlPeekBufferPositive(&pad, 1);
         unsigned now = pad.Buttons, pr = now & ~old;
-        const unsigned rep = PSP_CTRL_UP | PSP_CTRL_DOWN | PSP_CTRL_LEFT | PSP_CTRL_RIGHT;
+        const unsigned rep = PSP_CTRL_UP | PSP_CTRL_DOWN;
         if (now & rep) { if (++hold > 20 && hold % 4 == 0) pr |= now & rep; } else hold = 0;
         old = now;
 
         if (pr & PSP_CTRL_START) st.screen = st.screen == SCREEN_LIBRARY ? SCREEN_PLAYING : SCREEN_LIBRARY;
         if (pr & PSP_CTRL_SQUARE) g_stop = 1;
-        if (ntracks > 0) {
-            if (st.screen == SCREEN_LIBRARY) {
-                if (pr & PSP_CTRL_UP) st.sel = (st.sel + ntracks - 1) % ntracks;
-                if (pr & PSP_CTRL_DOWN) st.sel = (st.sel + 1) % ntracks;
-                if (pr & PSP_CTRL_LTRIGGER) st.sel = st.sel > LIB_ROWS ? st.sel - LIB_ROWS : 0;
-                if (pr & PSP_CTRL_RTRIGGER) st.sel = st.sel + LIB_ROWS < ntracks ? st.sel + LIB_ROWS : ntracks - 1;
-                if (pr & PSP_CTRL_CROSS) { g_req = st.sel; st.screen = SCREEN_PLAYING; }
-                if (pr & PSP_CTRL_CIRCLE && g_cur >= 0) g_paused = !g_paused;
+        if (pr & PSP_CTRL_TRIANGLE) g_shuffle = !g_shuffle;
+
+        if (st.screen == SCREEN_LIBRARY) {
+            int rebuild = 0;
+            if (menu_focus) {
+                if (pr & (PSP_CTRL_UP | PSP_CTRL_DOWN)) {
+                    pos.view = (pos.view + (pr & PSP_CTRL_UP ? VIEW_COUNT - 1 : 1)) % VIEW_COUNT;
+                    pos.level = 0; pos.key[0] = pos.key2[0] = 0; depth = 0;
+                    st.sel = st.top = 0; rebuild = 1;
+                }
+                if ((pr & (PSP_CTRL_RIGHT | PSP_CTRL_CROSS)) && nitems > 0) menu_focus = 0;
             } else {
-                if (pr & PSP_CTRL_CIRCLE && g_cur >= 0) g_paused = !g_paused;
-                if (pr & PSP_CTRL_CROSS && g_cur < 0) g_req = st.sel;
-                if (pr & PSP_CTRL_RTRIGGER && g_cur >= 0) g_req = next_of(g_cur);
-                if (pr & PSP_CTRL_LTRIGGER && g_cur >= 0) g_req = (g_cur + ntracks - 1) % ntracks;
-                if (pr & PSP_CTRL_SELECT) st.style = (st.style + 1) % STYLE_COUNT;
-                if (pr & PSP_CTRL_UP) st.style = (st.style + STYLE_COUNT - 1) % STYLE_COUNT;
-                if (pr & PSP_CTRL_DOWN) st.style = (st.style + 1) % STYLE_COUNT;
+                if (nitems > 0) {
+                    if (pr & PSP_CTRL_UP) st.sel = (st.sel + nitems - 1) % nitems;
+                    if (pr & PSP_CTRL_DOWN) st.sel = (st.sel + 1) % nitems;
+                    if (pr & PSP_CTRL_LTRIGGER) st.sel = st.sel > LIB_ROWS ? st.sel - LIB_ROWS : 0;
+                    if (pr & PSP_CTRL_RTRIGGER) st.sel = st.sel + LIB_ROWS < nitems ? st.sel + LIB_ROWS : nitems - 1;
+                }
+                if (pr & PSP_CTRL_LEFT) menu_focus = 1;
+                if ((pr & PSP_CTRL_CROSS) && nitems > 0) {
+                    LibItem *it = &items[st.sel];
+                    if (it->type == IT_TRACK) {
+                        /* la cola son las canciones de esta lista */
+                        int q = 0, qp = 0;
+                        g_qlen = 0;
+                        for (int i = 0; i < nitems; i++)
+                            if (items[i].type == IT_TRACK) { if (i == st.sel) qp = q; g_queue[q++] = items[i].track; }
+                        g_qpos = qp; g_qlen = q;
+                        g_req = it->track;
+                        st.screen = SCREEN_PLAYING;
+                    } else if (depth < 16) {
+                        back_sel[depth] = st.sel; back_top[depth] = st.top; depth++;
+                        if (it->type == IT_FOLDER) {
+                            char k[256];
+                            snprintf(k, sizeof k, "%s%s%s", pos.key, pos.key[0] ? "/" : "", it->label);
+                            snprintf(pos.key, sizeof pos.key, "%s", k);
+                        } else {
+                            pos.level = 1;
+                            snprintf(pos.key, sizeof pos.key, "%s", it->type == IT_ARTIST ? lib_artist(it->track) : lib_album(it->track));
+                            snprintf(pos.key2, sizeof pos.key2, "%s", lib_artist(it->track));
+                        }
+                        st.sel = st.top = 0; rebuild = 1;
+                    }
+                }
+                if (pr & PSP_CTRL_CIRCLE) {
+                    if (depth > 0) {
+                        depth--;
+                        if (pos.view == VIEW_FOLDERS) { char *sl = strrchr(pos.key, '/'); if (sl) *sl = 0; else pos.key[0] = 0; }
+                        else { pos.level = 0; pos.key[0] = pos.key2[0] = 0; }
+                        rebuild = 1;
+                        nitems = lib_build(&pos, items, MAX_TRACKS, crumb, sizeof crumb);
+                        st.sel = back_sel[depth] < nitems ? back_sel[depth] : 0; st.top = back_top[depth];
+                        rebuild = 0;
+                    } else menu_focus = 1;
+                }
             }
-            if (pr & PSP_CTRL_TRIANGLE) g_shuffle = !g_shuffle;
-            if (st.screen == SCREEN_PLAYING) {
-                if (pr & PSP_CTRL_LEFT) g_vol = g_vol > 0x800 ? g_vol - 0x800 : 0;
-                if (pr & PSP_CTRL_RIGHT) g_vol = g_vol < PSP_AUDIO_VOLUME_MAX - 0x800 ? g_vol + 0x800 : PSP_AUDIO_VOLUME_MAX;
-            }
+            if (rebuild) nitems = lib_build(&pos, items, MAX_TRACKS, crumb, sizeof crumb);
+            if (st.sel >= nitems) st.sel = nitems > 0 ? nitems - 1 : 0;
+            if (st.sel < st.top) st.top = st.sel;
+            if (st.sel >= st.top + LIB_ROWS) st.top = st.sel - LIB_ROWS + 1;
+            if (st.top > st.sel) st.top = st.sel;
+        } else {
+            if (pr & PSP_CTRL_CIRCLE && g_cur >= 0) g_paused = !g_paused;
+            if (pr & PSP_CTRL_CROSS && g_cur < 0 && g_qlen > 0) g_req = g_queue[g_qpos];
+            if (pr & PSP_CTRL_RTRIGGER && g_cur >= 0) g_req = q_step(+1);
+            if (pr & PSP_CTRL_LTRIGGER && g_cur >= 0) g_req = q_step(-1);
+            if (pr & PSP_CTRL_SELECT || pr & PSP_CTRL_DOWN) st.style = (st.style + 1) % STYLE_COUNT;
+            if (pr & PSP_CTRL_UP) st.style = (st.style + STYLE_COUNT - 1) % STYLE_COUNT;
         }
-        if (st.sel < st.top) st.top = st.sel;
-        if (st.sel >= st.top + LIB_ROWS) st.top = st.sel - LIB_ROWS + 1;
+        st.items = items; st.nitems = nitems; st.view = pos.view; st.menu_focus = menu_focus; st.crumb = crumb;
+        st.qpos = g_qpos; st.qlen = g_qlen;
 
         st.cur = g_cur; st.paused = g_paused; st.shuffle = g_shuffle;
-        st.vol_pct = (g_vol * 100 + PSP_AUDIO_VOLUME_MAX / 2) / PSP_AUDIO_VOLUME_MAX;
         st.pos = g_pos; st.len = g_len; st.fmt = (const char *)g_fmt;
         st.kbps = g_kbps; st.rate = g_rate; st.src_rate = g_srate; st.bits = g_bits; st.chans = g_chans;
         if (frame % 120 == 0) st.battery = scePowerIsBatteryExist() ? scePowerGetBatteryLifePercent() : -1;
