@@ -1,4 +1,4 @@
-/* Musica PSP v0.8.1 - reproductor de musica para PSP con interfaz grafica
+/* Musica PSP v0.8.2 - reproductor de musica para PSP con interfaz grafica
  * MP3 (Media Engine o mpg123), OGG Vorbis y FLAC; estilos Hi-Fi, casete y vinilo. */
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
@@ -65,7 +65,7 @@ static SceUID g_qlock = -1;
 #define QUNLOCK() sceKernelSignalSema(g_qlock, 1)
 static volatile int g_pos = 0, g_len = 0, g_rate = 0, g_kbps = 0, g_chans = 0, g_bits = 0, g_srate = 0;
 static volatile const char *g_fmt = "";
-int dec_len, dec_bits, dec_src_rate;
+int dec_len, dec_bits, dec_src_rate, dec_len_est;
 
 /* ---------- registro de arranque (log.txt en la carpeta de la app) ---------- */
 static char g_logpath[300] = "ms0:/PSP/GAME/MusicaPSP/log.txt";
@@ -243,13 +243,18 @@ static int play_track(int i, int start, int start_paused) {
     const Decoder *d = pick(tracks[i]);
     int rate = 0, ch = 0, kbps = 0;
     if (!d) return 1;
+    /* continuar a mitad de un MP3: el Media Engine de la PSP real no puede empezar a mitad
+       del archivo (log.txt de la consola: siempre cuadro=80671402), asi que esa cancion va
+       por software (mpg123); las siguientes vuelven al Media Engine */
+    if (d == &dec_mp3 && start > 0) d = &dec_mp3sw;
     set_cpu(d->cpu_mhz);
-    dec_len = dec_bits = dec_src_rate = 0;
+    dec_len = dec_bits = dec_src_rate = dec_len_est = 0;
     if (d->open(tracks[i], &rate, &ch, &kbps) < 0) {
-        if (d != &dec_mp3) return 1;
-        d = &dec_mp3sw;   /* el Media Engine no lo acepta: por software */
+        if (d == &dec_mp3sw && start > 0) { d = &dec_mp3; start = 0; logmsg("mp3: mpg123 no abre; Media Engine desde el inicio"); }
+        else if (d == &dec_mp3) d = &dec_mp3sw;   /* el Media Engine no lo acepta: por software */
+        else return 1;
         set_cpu(d->cpu_mhz);
-        dec_len = dec_bits = dec_src_rate = 0;
+        dec_len = dec_bits = dec_src_rate = dec_len_est = 0;
         if (d->open(tracks[i], &rate, &ch, &kbps) < 0) return 1;
     }
     int result = 1, cur = 0, mhz = d->cpu_mhz;
@@ -263,38 +268,23 @@ static int play_track(int i, int start, int start_paused) {
         g_len = dec_len; g_bits = dec_bits; g_srate = dec_src_rate;
         QLOCK(); g_cur = i; g_pos = 0; QUNLOCK();
         /* continuar donde se quedo */
-        if (start > 0 && d->seek && (dec_len <= 0 || start < dec_len - 1)) {
+        if (start > 0 && d->seek && (dec_len <= 0 || dec_len_est || start < dec_len - 1)) {
+            g_pos = start;   /* mientras salta, la pantalla ya muestra el segundo */
+            unsigned t0 = sceKernelGetSystemTimeLow();
             int sk = d->seek(start);   /* -2: volvio al inicio */
-            if (sk != 0 && d == &dec_mp3) {
-                /* en la PSP real el Media Engine a veces no puede empezar a mitad del archivo:
-                   esta cancion sigue por software (mpg123 salta al segundo exacto); las
-                   siguientes vuelven al Media Engine */
-                int len = dec_len, r2 = 0, c2 = 0, k2 = 0;
-                d->close();
-                if (dec_mp3sw.open(tracks[i], &r2, &c2, &k2) == 0 && r2 == rate) {
-                    d = &dec_mp3sw;
-                    if (dec_len <= 0) dec_len = len;
-                    g_len = dec_len;
-                    g_pos = start;   /* mientras salta, la pantalla ya muestra el segundo */
-                    sk = d->seek(start);
-                    logmsg("mp3: salto por software a %d s: %s", start, sk == 0 ? "ok" : "fallo, desde el inicio");
-                } else {
-                    if (r2 > 0) dec_mp3sw.close();
-                    dec_len = len;
-                    int e = d->open(tracks[i], &rate, &ch, &kbps);   /* volver al Media Engine, desde el inicio */
-                    logmsg("mp3: sin salto por software; Media Engine desde el inicio: %d", e);
-                    sk = -1;
-                    if (e < 0) { d = NULL; }
-                }
-            }
-            if (sk == 0) { played = (long)start * rate; g_pos = start; }
+            if (d == &dec_mp3sw)
+                logmsg("mp3: continuar por software a %d s: %s en %u ms (duracion %d s%s)", start, sk == 0 ? "ok" : "fallo, desde el inicio",
+                       (sceKernelGetSystemTimeLow() - t0) / 1000, dec_len, dec_len_est ? ", estimada" : "");
+            if (sk == 0) played = (long)start * rate;
+            else g_pos = 0;
         }
-        if (!d) { while (sceAudioSRCChRelease() < 0) sceKernelDelayThread(1000); return 1; }
         if (start_paused) g_paused = 1;
         while (g_running) {
             if (g_req >= 0 || g_stop) { result = 0; break; }
             /* salvaguarda: si el decodificador no avisa del final, no sonar en silencio sin fin */
-            if (dec_len > 0 && played / rate > dec_len + dec_len / 2 + 10) break;
+            if (dec_len > 0 && !dec_len_est && played / rate > dec_len + dec_len / 2 + 10) break;
+            /* duracion estimada (MP3 de tasa variable sin Xing): si se pasa, la barra crece con lo sonado */
+            if (dec_len_est && played / rate >= g_len) g_len = played / rate + 1;
             if (g_paused || g_susp) { sceKernelDelayThread(20000); continue; }
 #ifdef PERF
             unsigned t0 = sceKernelGetSystemTimeLow();

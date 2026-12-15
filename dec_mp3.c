@@ -24,7 +24,7 @@ static int id3_size(SceUID f) {
 }
 
 /* ---- cabeceras de cuadro MP3 (capa III) ---- */
-typedef struct { int ver, rate, len, mono; } Hdr;   /* ver: 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5 */
+typedef struct { int ver, rate, len, mono, bi; } Hdr;   /* bi: indice de tasa de bits */   /* ver: 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5 */
 static int parse_hdr(const unsigned char *p, Hdr *o) {
     static const short br1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
     static const short br2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
@@ -34,7 +34,7 @@ static int parse_hdr(const unsigned char *p, Hdr *o) {
     if (ver == 1 || layer != 1 || bi == 0 || bi == 15 || si == 3) return 0;
     int rate = sr[si] >> (ver == 3 ? 0 : ver == 2 ? 1 : 2);
     int br = (ver == 3 ? br1[bi] : br2[bi]) * 1000;
-    o->ver = ver; o->rate = rate; o->mono = (p[3] >> 6) == 3;
+    o->ver = ver; o->rate = rate; o->mono = (p[3] >> 6) == 3; o->bi = bi;
     o->len = (ver == 3 ? 144 : 72) * br / rate + pad;
     return o->len > 4;
 }
@@ -70,6 +70,28 @@ static void read_xing(void) {
     if (fl & 4) { memcpy(toc, x, 100); x_toc = 1; }
 }
 
+/* tasa fija si las cabeceras al 25, 50 y 75 % tienen la misma tasa de bits que la primera */
+static int probe_cbr(void) {
+    Hdr a, b;
+    if (find_frame(s_start, &a) < 0) return 0;
+    for (int k = 1; k <= 3; k++) {
+        int p = s_start + (int)((long long)(s_end - s_start) * k / 4);
+        if (find_frame(p, &b) < 0 || b.bi != a.bi) return 0;
+    }
+    return 1;
+}
+int mp3_probe(const char *path, int *xing, int *cbr) {
+    if (fd >= 0) return -1;   /* el Media Engine tiene un archivo abierto */
+    fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
+    if (fd < 0) return -1;
+    s_start = id3_size(fd);
+    s_end = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    read_xing();
+    *xing = x_frames > 0 || x_toc;
+    *cbr = probe_cbr();
+    sceIoClose(fd); fd = -1;
+    return 0;
+}
 static int fill(void) {
     unsigned char *dst; SceInt32 w, pos;
     if (eof) return 0;
@@ -128,6 +150,7 @@ static int mp3_open(const char *path, int *rate, int *chans, int *kbps) {
     s_start = id3_size(fd);
     s_end = sceIoLseek32(fd, 0, PSP_SEEK_END);
     read_xing();
+    int cbr = x_frames > 0 ? 0 : probe_cbr();
     if (me_start(s_start) < 0) { mp3_close(); return -1; }
     got = 0;
     *rate = mrate = sceMp3GetSamplingRate(h);
@@ -137,8 +160,10 @@ static int mp3_open(const char *path, int *rate, int *chans, int *kbps) {
         dec_len = (int)((long long)x_frames * spf / mrate);
         int bytes = x_bytes > 0 ? x_bytes : s_end - s_start;
         if (dec_len > 0) *kbps = (int)((long long)bytes * 8 / dec_len / 1000);
-    } else if (kbps0 > 0)
+    } else if (kbps0 > 0) {
         dec_len = (int)((long long)(s_end - s_start) * 8 / (kbps0 * 1000));
+        dec_len_est = !cbr;   /* tasa variable sin Xing: la duracion es una estimacion */
+    }
     return 0;
 }
 static int mp3_read(short *out, int frames) {

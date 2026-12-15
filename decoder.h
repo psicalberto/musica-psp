@@ -18,6 +18,10 @@ typedef struct {
 extern const Decoder dec_mp3, dec_mp3sw, dec_ogg, dec_flac;
 /* datos extra que rellena open(): duracion (s), bits y frecuencia originales (FLAC) */
 extern int dec_len, dec_bits, dec_src_rate;
+/* 1 si dec_len es una estimacion poco fiable (MP3 de tasa variable sin cabecera Xing) */
+extern int dec_len_est;
+/* MP3: mira si tiene cabecera Xing/Info y si la tasa es fija (cabeceras al 25, 50 y 75 %) */
+int mp3_probe(const char *path, int *xing, int *cbr);
 /* registro en log.txt (main.c) */
 void logmsg(const char *fmt, ...);
 

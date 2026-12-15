@@ -17,9 +17,12 @@ static int sw_open(const char *path, int *rate, int *chans, int *kbps) {
     if (!inited) { mpg123_init(); inited = 1; }
     mh = mpg123_new(NULL, NULL);
     if (!mh) return -1;
-    /* FUZZY: saltar estimando el byte (exacto en CBR, por la tabla Xing en VBR) en vez de
-       recorrer cuadro a cuadro, que en temas largos tardaba varios segundos */
-    mpg123_param(mh, MPG123_FLAGS, MPG123_QUIET | MPG123_FUZZY, 0);
+    /* FUZZY: saltar estimando el byte en vez de recorrer cuadro a cuadro (en temas largos
+       tardaba segundos). Solo donde la estimacion es buena: tasa fija o con tabla Xing.
+       En tasa variable sin Xing caia a decenas de segundos: ahi salto exacto, aunque lento. */
+    int xing = 0, cbr = 0;
+    if (mp3_probe(path, &xing, &cbr) < 0) xing = cbr = 0;
+    mpg123_param(mh, MPG123_FLAGS, MPG123_QUIET | (xing || cbr ? MPG123_FUZZY : 0), 0);
     if (mpg123_open(mh, path) != MPG123_OK) { sw_close(); return -1; }
     long r; int ch, enc;
     if (mpg123_getformat(mh, &r, &ch, &enc) != MPG123_OK) { sw_close(); return -1; }
@@ -30,6 +33,7 @@ static int sw_open(const char *path, int *rate, int *chans, int *kbps) {
     *rate = srate = r;
     off_t n = mpg123_length(mh);
     if (n > 0 && r > 0) dec_len = (int)(n / r);
+    dec_len_est = !xing && !cbr;
     *chans = sch = ch;
     return 0;
 }
