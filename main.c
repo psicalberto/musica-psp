@@ -231,6 +231,117 @@ static void scan(const char *dir, int depth) {
 }
 static int cmp(const void *a, const void *b) { return strcasecmp(a, b); }
 
+/* ---------- biblioteca guardada (biblioteca.txt en la carpeta de la app) ----------
+ * Recorrer todas las carpetas de MUSIC en la Memory Stick es lo lento del arranque.
+ * La lista de canciones se guarda junto con una "firma" barata: lo que hay en MUSIC y
+ * en sus subcarpetas directas (nombre, tamano y fecha de cada cosa). Copiar canciones
+ * a un album cambia la fecha de su carpeta, que aparece en la lista del artista, asi
+ * que la firma cambia y se vuelve a buscar. Para cambios mas hondos (MUSIC/A/B/C/...)
+ * basta mantener R al abrir la app. Si una cancion guardada ya no esta, la lista se
+ * borra y el siguiente arranque busca de nuevo. */
+static char g_bibpath[300];
+#define BIB_MAGIC "MusicaPSP biblioteca 1"
+static unsigned bib_mix(unsigned h, unsigned v) { return (h ^ v) * 16777619u; }
+static unsigned bib_dir_sig(const char *dir, int depth, unsigned h) {
+    SceUID d = sceIoDopen(dir);
+    if (d < 0) return bib_mix(h, 0xD1AD);
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    while (sceIoDread(d, &e) > 0) {
+        if (e.d_name[0] != '.') {
+            for (const char *p = e.d_name; *p; p++) h = bib_mix(h, (unsigned char)*p);
+            const ScePspDateTime *t = &e.d_stat.sce_st_mtime;
+            h = bib_mix(h, (unsigned)e.d_stat.st_mode);
+            h = bib_mix(h, (unsigned)e.d_stat.st_size);
+            h = bib_mix(h, ((unsigned)t->year << 16) | ((unsigned)t->month << 8) | t->day);
+            h = bib_mix(h, ((unsigned)t->hour << 16) | ((unsigned)t->minute << 8) | t->second);
+            if (depth == 0 && FIO_S_ISDIR(e.d_stat.st_mode)) {
+                char p[PATH_LEN];
+                snprintf(p, sizeof p, "%s/%s", dir, e.d_name);
+                h = bib_dir_sig(p, 1, h);
+            }
+        }
+        memset(&e, 0, sizeof e);
+    }
+    sceIoDclose(d);
+    return bib_mix(h, 0xF1D);
+}
+static unsigned bib_signature(void) {
+    unsigned h = 2166136261u;
+    h = bib_dir_sig("ms0:/MUSIC", 0, h);
+    h = bib_dir_sig("ef0:/MUSIC", 0, h);
+    return h;
+}
+/* carga la lista guardada si su firma coincide; devuelve cuantas canciones o -1 */
+static int bib_load(unsigned sig) {
+    SceUID f = sceIoOpen(g_bibpath, PSP_O_RDONLY, 0);
+    if (f < 0) return -1;
+    int size = (int)sceIoLseek(f, 0, PSP_SEEK_END);
+    sceIoLseek(f, 0, PSP_SEEK_SET);
+    char *b = size > 0 && size <= MAX_TRACKS * PATH_LEN + 64 ? malloc(size + 1) : NULL;
+    int got = b ? sceIoRead(f, b, size) : -1;
+    sceIoClose(f);
+    if (!b || got != size) { free(b); return -1; }
+    b[size] = 0;
+    unsigned fsig = 0; int n = -1, k = 0;
+    char *line = b, *nl = strchr(line, '\n');
+    if (nl) *nl = 0;
+    if (strncmp(line, BIB_MAGIC " ", sizeof BIB_MAGIC) != 0 ||
+        sscanf(line + sizeof BIB_MAGIC, "%x %d", &fsig, &n) != 2 || fsig != sig || n < 0 || n > MAX_TRACKS) {
+        free(b); return -1;
+    }
+    while (nl && k < n) {
+        line = nl + 1;
+        nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        size_t l = strlen(line);
+        if (l && line[l - 1] == '\r') line[--l] = 0;
+        if (!l) continue;
+        /* solo rutas que la app misma pudo haber guardado */
+        if (l >= PATH_LEN || (strncmp(line, "ms0:/MUSIC/", 11) && strncmp(line, "ef0:/MUSIC/", 11)) || !pick(line)) break;
+        memcpy(tracks[k++], line, l + 1);
+    }
+    free(b);
+    return k == n ? n : -1;
+}
+static void bib_save(unsigned sig) {
+    size_t cap = 64 + (size_t)ntracks * PATH_LEN, len = 0;
+    char *b = malloc(cap);
+    if (!b) return;
+    len += snprintf(b, cap, BIB_MAGIC " %08x %d\n", sig, ntracks);
+    for (int i = 0; i < ntracks; i++) len += snprintf(b + len, cap - len, "%s\n", tracks[i]);
+    SceUID f = sceIoOpen(g_bibpath, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    int ok = f >= 0 && sceIoWrite(f, b, len) == (int)len;
+    if (f >= 0) sceIoClose(f);
+    if (!ok) sceIoRemove(g_bibpath);   /* nunca dejar una lista a medias */
+    free(b);
+    logmsg("biblioteca guardada: %s", ok ? "si" : "no se pudo escribir");
+}
+/* una cancion no abre: si es porque ya no esta, la lista guardada quedo vieja */
+static void bib_check_missing(int i) {
+    SceIoStat stt;
+    /* solo si de verdad "no existe" y la Memory Stick responde (al despertar puede tardar) */
+    if (sceIoGetstat(tracks[i], &stt) == (int)0x80010002 &&
+        sceIoGetstat(!strncmp(tracks[i], "ef0:", 4) ? "ef0:/MUSIC" : "ms0:/MUSIC", &stt) >= 0 &&
+        sceIoRemove(g_bibpath) >= 0)
+        logmsg("falta %s: se buscara de nuevo al abrir la app", tracks[i]);
+}
+/* recorre MUSIC entera de nuevo y guarda la lista */
+static void search_tracks(unsigned sig, unsigned firma_ms, const char *por) {
+    logmsg("buscando canciones (%s)...", por);
+    ui_message("Buscando canciones…", ""); SDL_RenderPresent(g_ren);
+    unsigned t0 = sceKernelGetSystemTimeLow();
+    ntracks = 0;
+    scan("ms0:/MUSIC", 0);
+    scan("ef0:/MUSIC", 0); /* memoria interna de la PSP Go */
+    qsort(tracks, ntracks, PATH_LEN, cmp);
+    logmsg("canciones encontradas: %d (firma %u ms, busqueda %u ms)", ntracks, firma_ms,
+           (sceKernelGetSystemTimeLow() - t0) / 1000);
+    /* si la consola se suspendio a mitad, la lista pudo quedar cortada: no se guarda */
+    if (g_susp || g_woke) logmsg("suspension durante la busqueda: la lista no se guarda");
+    else bib_save(sig);
+}
+
 /* ---------- audio ---------- */
 #define BLOCK 1024
 static short outbuf[2][BLOCK * 2] __attribute__((aligned(64)));
@@ -252,10 +363,10 @@ static int play_track(int i, int start, int start_paused) {
     if (d->open(tracks[i], &rate, &ch, &kbps) < 0) {
         if (d == &dec_mp3sw && start > 0) { d = &dec_mp3; start = 0; logmsg("mp3: mpg123 no abre; Media Engine desde el inicio"); }
         else if (d == &dec_mp3) d = &dec_mp3sw;   /* el Media Engine no lo acepta: por software */
-        else return 1;
+        else { bib_check_missing(i); return 1; }
         set_cpu(d->cpu_mhz);
         dec_len = dec_bits = dec_src_rate = dec_len_est = 0;
-        if (d->open(tracks[i], &rate, &ch, &kbps) < 0) return 1;
+        if (d->open(tracks[i], &rate, &ch, &kbps) < 0) { bib_check_missing(i); return 1; }
     }
     int result = 1, cur = 0, mhz = d->cpu_mhz;
     long played = 0;
@@ -378,6 +489,77 @@ static int audio_thread(SceSize a, void *p) {
     return 0;
 }
 
+/* cola = las canciones de la carpeta de t (sin subcarpetas); *qp = lugar de t en ella */
+static int folder_queue(int t, int *qtmp, int *qp) {
+    const char *sl = strrchr(tracks[t], '/');
+    int dl = sl ? (int)(sl - tracks[t]) : 0, q = 0;
+    *qp = 0;
+    for (int i = 0; i < ntracks; i++)
+        if (!strncmp(tracks[i], tracks[t], dl) && tracks[i][dl] == '/' && !strchr(tracks[i] + dl + 1, '/')) {
+            if (i == t) *qp = q;
+            qtmp[q++] = i;
+        }
+    return q;
+}
+/* numero de la cancion con esa ruta en la lista nueva (ordenada con cmp), o -1 */
+static int find_track(const char *path) {
+    int lo = 0, hi = ntracks - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, c = strcasecmp(path, tracks[mid]);
+        if (c == 0) {   /* puede haber rutas que solo cambian en mayusculas: mirar las vecinas */
+            for (int i = mid; i >= 0 && !strcasecmp(path, tracks[i]); i--) if (!strcmp(path, tracks[i])) return i;
+            for (int i = mid + 1; i < ntracks && !strcasecmp(path, tracks[i]); i++) if (!strcmp(path, tracks[i])) return i;
+            return -1;
+        }
+        if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return -1;
+}
+/* "Actualizar" del menu de la biblioteca: buscar de nuevo sin cerrar la app.
+ * Con la lista nueva cambian los numeros de las canciones, asi que primero se para
+ * el audio; al terminar, si la cancion que sonaba sigue ahi, continua en el mismo
+ * segundo (su carpeta es la cola, como al abrir la app). Devuelve 0 si se actualizo. */
+static int refresh_library(int *qtmp) {
+    char path[PATH_LEN] = "";
+    int sec = 0, was_paused = g_paused;
+    QLOCK();
+    if (g_cur >= 0) { snprintf(path, sizeof path, "%s", tracks[g_cur]); sec = g_pos; }
+    g_req = -1; g_stop = 1;
+    QUNLOCK();
+    ui_message("Actualizando la biblioteca…", ""); SDL_RenderPresent(g_ren);
+    for (int w = 0; w < 300 && (g_stop || g_cur >= 0); w++) sceKernelDelayThread(10000);
+    if (g_stop || g_cur >= 0) { logmsg("actualizar: el audio no se detuvo, no se toca la lista"); return -1; }
+    /* la cola se guarda por rutas (en el orden de la lista) para rehacerla con los numeros nuevos */
+    QLOCK();
+    int qn = g_qlen;
+    char (*qpaths)[PATH_LEN] = qn > 0 ? malloc((size_t)qn * PATH_LEN) : NULL;
+    if (qpaths) for (int i = 0; i < qn; i++) memcpy(qpaths[i], tracks[g_qorig[i]], PATH_LEN);
+    QUNLOCK();
+    unsigned t0 = sceKernelGetSystemTimeLow();
+    unsigned sig = bib_signature();
+    search_tracks(sig, (sceKernelGetSystemTimeLow() - t0) / 1000, "Actualizar del menu");
+    if (lib_init(tracks, ntracks) < 0) fatal("Sin memoria para la biblioteca", NULL);
+    int t = path[0] ? find_track(path) : -1, q = 0, qp = 0;
+    if (qpaths) {   /* misma cola, sin las canciones que ya no estan */
+        for (int i = 0; i < qn; i++) {
+            int k = find_track(qpaths[i]);
+            if (k < 0) continue;
+            if (k == t) qp = q;
+            qtmp[q++] = k;
+        }
+        free(qpaths);
+    } else if (qn > 0 && t >= 0) q = folder_queue(t, qtmp, &qp);   /* sin memoria: su carpeta */
+    if (t >= 0 && q == 0) q = folder_queue(t, qtmp, &qp);
+    if (q == 0) { for (int i = 0; i < ntracks; i++) qtmp[i] = i; q = ntracks; qp = 0; }
+    QLOCK();
+    q_set(qtmp, q, qp);
+    if (t >= 0) { g_req_pos = sec; g_req_paused = was_paused; g_req = t; }
+    QUNLOCK();
+    logmsg("actualizar: cola de %d canciones (antes %d)", q, qn);
+    if (path[0]) logmsg(t >= 0 ? "actualizar: sigue %s en %d s" : "actualizar: ya no esta %s", path, sec);
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     int t = sceKernelCreateThread("cb", cb_thread, 0x11, 0xFA0, 0, 0);
     if (t >= 0) sceKernelStartThread(t, 0, 0);
@@ -421,21 +603,29 @@ int main(int argc, char *argv[]) {
     logmsg("fuentes ok");
 
     g_ren = ren;
-    ui_message("Buscando canciones…", ""); SDL_RenderPresent(ren);
-    unsigned t_splash = sceKernelGetSystemTimeLow();
+    ui_message("Abriendo la biblioteca…", ""); SDL_RenderPresent(ren);
     tracks = malloc(MAX_TRACKS * PATH_LEN);
     if (!tracks) fatal("Sin memoria para la lista de canciones", NULL);
-    logmsg("buscando canciones...");
-    scan("ms0:/MUSIC", 0);
-    scan("ef0:/MUSIC", 0); /* memoria interna de la PSP Go */
-    /* que la pantalla de inicio (con la autoria) se alcance a leer aunque la busqueda sea rapida */
-    { static const unsigned MIN_US = 2000000; unsigned el = sceKernelGetSystemTimeLow() - t_splash; if (el < MIN_US) sceKernelDelayThread(MIN_US - el); }
-    qsort(tracks, ntracks, PATH_LEN, cmp);
-    logmsg("canciones encontradas: %d", ntracks);
+    snprintf(g_bibpath, sizeof g_bibpath, "%s/biblioteca.txt", appdir);
+    {
+        unsigned t0 = sceKernelGetSystemTimeLow();
+        unsigned sig = bib_signature();
+        unsigned t1 = sceKernelGetSystemTimeLow();
+        SceCtrlData p0;
+        sceCtrlPeekBufferPositive(&p0, 1);
+        int forzar = (p0.Buttons & PSP_CTRL_RTRIGGER) != 0;   /* R al abrir: buscar de nuevo */
+        int n = forzar ? -1 : bib_load(sig);
+        if (n >= 0) {
+            ntracks = n;
+            logmsg("biblioteca guardada: %d canciones (firma %u ms, lectura %u ms)", n,
+                   (t1 - t0) / 1000, (sceKernelGetSystemTimeLow() - t1) / 1000);
+        } else search_tracks(sig, (t1 - t0) / 1000, forzar ? "R al abrir" : "no hay lista guardada o cambio MUSIC");
+    }
     if (lib_init(tracks, ntracks) < 0) fatal("Sin memoria para la biblioteca", NULL);
-    g_queue = malloc((ntracks ? ntracks : 1) * sizeof(int));
-    g_qorig = malloc((ntracks ? ntracks : 1) * sizeof(int));
-    int *qtmp = malloc((ntracks ? ntracks : 1) * sizeof(int));
+    /* del tamano maximo: con "Actualizar" la lista puede crecer */
+    g_queue = malloc(MAX_TRACKS * sizeof(int));
+    g_qorig = malloc(MAX_TRACKS * sizeof(int));
+    int *qtmp = malloc(MAX_TRACKS * sizeof(int));
     LibItem *items = malloc(MAX_TRACKS * sizeof(LibItem));
     if (!g_queue || !g_qorig || !qtmp || !items) fatal("Sin memoria para la biblioteca", NULL);
     g_qlock = sceKernelCreateSema("cola", 0, 1, 1, NULL);
@@ -447,13 +637,7 @@ int main(int argc, char *argv[]) {
     int resume = -1;
     for (int i = 0; cfg_track[0] && i < ntracks; i++) if (!strcmp(tracks[i], cfg_track)) { resume = i; break; }
     if (resume >= 0) {
-        const char *sl = strrchr(tracks[resume], '/');
-        int dl = sl ? (int)(sl - tracks[resume]) : 0, q = 0, qp = 0;
-        for (int i = 0; i < ntracks; i++)
-            if (!strncmp(tracks[i], tracks[resume], dl) && tracks[i][dl] == '/' && !strchr(tracks[i] + dl + 1, '/')) {
-                if (i == resume) qp = q;
-                qtmp[q++] = i;
-            }
+        int qp, q = folder_queue(resume, qtmp, &qp);
         q_set(qtmp, q, qp);
         g_req_pos = cfg_sec; g_req_paused = 1; g_req = resume;
         logmsg("continuar: %s en %d s", cfg_track, cfg_sec);
@@ -485,7 +669,7 @@ int main(int argc, char *argv[]) {
     memset(&pos, 0, sizeof pos);
     char crumb[300];
     int nitems = lib_build(&pos, items, MAX_TRACKS, crumb, sizeof crumb);
-    int menu_focus = 0;
+    int menu_focus = 0, menu_sel = 0;   /* menu_sel: fila del menu (0..VIEW_COUNT-1 vistas, MENU_REFRESH) */
     int back_sel[16], back_top[16], depth = 0;   /* para volver con O al mismo sitio */
     unsigned old = 0, frame = 0;
     int hold = 0;
@@ -563,11 +747,22 @@ int main(int argc, char *argv[]) {
             int rebuild = 0;
             if (menu_focus) {
                 if (pr & (PSP_CTRL_UP | PSP_CTRL_DOWN)) {
-                    pos.view = (pos.view + (pr & PSP_CTRL_UP ? VIEW_COUNT - 1 : 1)) % VIEW_COUNT;
-                    pos.level = 0; pos.key[0] = pos.key2[0] = 0; depth = 0;
-                    st.sel = st.top = 0; rebuild = 1;
+                    menu_sel = (menu_sel + (pr & PSP_CTRL_UP ? MENU_ROWS - 1 : 1)) % MENU_ROWS;
+                    if (menu_sel < VIEW_COUNT) {   /* en "Actualizar" se sigue viendo la ultima vista */
+                        pos.view = menu_sel;
+                        pos.level = 0; pos.key[0] = pos.key2[0] = 0; depth = 0;
+                        st.sel = st.top = 0; rebuild = 1;
+                    }
                 }
-                if ((pr & (PSP_CTRL_RIGHT | PSP_CTRL_CROSS)) && nitems > 0) menu_focus = 0;
+                if (menu_sel == MENU_REFRESH && (pr & PSP_CTRL_CROSS)) {
+                    if (refresh_library(qtmp) == 0) {
+                        st.ntracks = ntracks;
+                        sv_cur = -1; sv_pos = -100; sv_wait = 0;   /* sin guardar ajustes hasta que vuelva a sonar */
+                        pos.level = 0; pos.key[0] = pos.key2[0] = 0; depth = 0;
+                        st.sel = st.top = 0; rebuild = 1;
+                    }
+                    sceCtrlPeekBufferPositive(&pad, 1); old = pad.Buttons;   /* lo pulsado mientras buscaba no cuenta */
+                } else if ((pr & (PSP_CTRL_RIGHT | PSP_CTRL_CROSS)) && nitems > 0) { menu_focus = 0; menu_sel = pos.view; }
             } else {
                 if (nitems > 0) {
                     if (pr & PSP_CTRL_UP) st.sel = (st.sel + nitems - 1) % nitems;
@@ -575,7 +770,7 @@ int main(int argc, char *argv[]) {
                     if (pr & PSP_CTRL_LTRIGGER) st.sel = st.sel > LIB_ROWS ? st.sel - LIB_ROWS : 0;
                     if (pr & PSP_CTRL_RTRIGGER) st.sel = st.sel + LIB_ROWS < nitems ? st.sel + LIB_ROWS : nitems - 1;
                 }
-                if (pr & PSP_CTRL_LEFT) menu_focus = 1;
+                if (pr & PSP_CTRL_LEFT) { menu_focus = 1; menu_sel = pos.view; }
                 if ((pr & PSP_CTRL_CROSS) && nitems > 0) {
                     LibItem *it = &items[st.sel];
                     if (it->type == IT_TRACK) {
@@ -610,7 +805,7 @@ int main(int argc, char *argv[]) {
                         nitems = lib_build(&pos, items, MAX_TRACKS, crumb, sizeof crumb);
                         st.sel = back_sel[depth] < nitems ? back_sel[depth] : 0; st.top = back_top[depth];
                         rebuild = 0;
-                    } else menu_focus = 1;
+                    } else { menu_focus = 1; menu_sel = pos.view; }
                 }
             }
             if (rebuild) nitems = lib_build(&pos, items, MAX_TRACKS, crumb, sizeof crumb);
@@ -657,7 +852,7 @@ int main(int argc, char *argv[]) {
                 cfg_style = st.style; dirty = 90;
             }
         }
-        st.items = items; st.nitems = nitems; st.view = pos.view; st.menu_focus = menu_focus; st.crumb = crumb;
+        st.items = items; st.nitems = nitems; st.view = pos.view; st.menu_focus = menu_focus; st.menu_sel = menu_sel; st.crumb = crumb;
         st.qpos = g_qpos; st.qlen = g_qlen;
 
         st.cur = g_cur; st.paused = g_paused; st.shuffle = g_shuffle;

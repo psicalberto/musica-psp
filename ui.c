@@ -100,9 +100,78 @@ static SDL_Texture *text_tex(TTF_Font *f, const char *s, Uint32 col, int *w, int
     *w = victim->w; *h = victim->h;
     return victim->t;
 }
+/* Textos que no caben en una textura (512 px) o en la cache (95 bytes): se parten en tramos,
+ * a ser posible por un espacio, y solo se crean las texturas de los que se ven. */
+#define SEG_PX 240
+#define SEG_MAX 32
+typedef struct { TTF_Font *f; char s[256]; int n, w; short off[SEG_MAX + 1], x[SEG_MAX + 1]; unsigned used; } LongText;
+static LongText longs[24];
+
+static const LongText *long_text(TTF_Font *f, const char *s) {   /* n == 0: cabe en una textura normal */
+    size_t len = strlen(s);
+    if (len >= sizeof longs[0].s) return NULL;
+    LongText *c = &longs[0];
+    for (int i = 0; i < 24; i++) {
+        if (longs[i].f == f && !strcmp(longs[i].s, s)) { longs[i].used = g_frame; return &longs[i]; }
+        if (!longs[i].f || longs[i].used < c->used) c = &longs[i];
+    }
+    int h;
+    c->f = f; c->used = g_frame; c->n = 0; c->w = 0;
+    memcpy(c->s, s, len + 1);
+    if (TTF_SizeUTF8(f, s, &c->w, &h) != 0 || (c->w <= 500 && len < sizeof cache[0].s)) return c;
+    size_t pos = 0;
+    while (pos < len && c->n < SEG_MAX) {
+        int ext, cnt = 0;
+        if (TTF_MeasureUTF8(f, s + pos, SEG_PX, &ext, &cnt) != 0 || cnt < 1) cnt = 1;
+        size_t e = pos, sp = 0;
+        while (cnt-- > 0 && e < len) {
+            size_t k = e + 1;
+            while (k < len && (s[k] & 0xC0) == 0x80) k++;   /* letra UTF-8 entera */
+            if (k - pos >= sizeof cache[0].s) break;
+            e = k;
+            if (s[e - 1] == ' ') sp = e;
+        }
+        if (e < len && sp) e = sp;
+        c->off[c->n] = (short)pos;
+        c->n++;
+        pos = e;
+        /* donde empieza el tramo siguiente: ancho de todo lo anterior */
+        char pre[256]; int pw = c->w;
+        if (pos < len) { memcpy(pre, s, pos); pre[pos] = 0; TTF_SizeUTF8(f, pre, &pw, &h); }
+        c->off[c->n] = (short)pos; c->x[c->n] = (short)pw;
+    }
+    return c;
+}
+static unsigned g_mq0;   /* fotograma en el que empieza a contar la marquesina */
+static int marquee(int w, int maxw) {
+    int extra = w - maxw, p = ((g_frame - g_mq0) / 2) % (extra + 150);
+    return p < 60 ? 0 : (p < 60 + extra ? p - 60 : extra);
+}
+static int txt_long(const LongText *l, int x, int y, Uint32 col, int maxw) {
+    int off = l->w > maxw ? marquee(l->w, maxw) : 0;
+    for (int k = 0; k < l->n; k++) {
+        int sx = l->x[k] - off, w, h;
+        if (sx >= maxw) break;
+        if (l->x[k + 1] - off <= 0) continue;
+        char seg[96]; int n = l->off[k + 1] - l->off[k];
+        memcpy(seg, l->s + l->off[k], n); seg[n] = 0;
+        SDL_Texture *t = text_tex(l->f, seg, col, &w, &h);
+        if (!t) continue;
+        int c0 = sx < 0 ? -sx : 0, cw = w - c0;
+        if (sx + c0 + cw > maxw) cw = maxw - sx - c0;
+        if (cw <= 0) continue;
+        SDL_Rect src = { c0, 0, cw, h }, d = { x + sx + c0, y, cw, h };
+        SDL_RenderCopy(R, t, &src, &d);
+    }
+    return l->w < maxw ? l->w : maxw;
+}
 /* align: 0 izquierda, 1 derecha, 2 centro. Si no cabe en maxw, se desplaza (marquesina). Devuelve ancho. */
 static int txt(TTF_Font *f, const char *s, int x, int y, Uint32 col, int maxw, int align) {
     int w, h;
+    if (maxw > 0 && align == 0 && strlen(s) >= 18) {   /* con menos letras siempre cabe en una textura */
+        const LongText *l = long_text(f, s);
+        if (l && l->n) return txt_long(l, x, y, col, maxw);
+    }
     SDL_Texture *t = text_tex(f, s, col, &w, &h);
     if (!t) return 0;
     if (maxw <= 0 || w <= maxw) {
@@ -111,11 +180,52 @@ static int txt(TTF_Font *f, const char *s, int x, int y, Uint32 col, int maxw, i
         SDL_RenderCopy(R, t, &src, &d);
         return w;
     }
-    int extra = w - maxw, cyc = extra + 150, p = (g_frame / 2) % cyc;
-    int off = p < 60 ? 0 : (p < 60 + extra ? p - 60 : extra);
+    int off = marquee(w, maxw);
     SDL_Rect src = { off, 0, maxw, h }, d = { x, y, maxw, h };
     SDL_RenderCopy(R, t, &src, &d);
     return maxw;
+}
+/* texto quieto: si no cabe en maxw, se corta por una letra entera y acaba en "…".
+ * Medir es caro en la PSP: el resultado se guarda y solo se calcula al cambiar el texto. */
+typedef struct { TTF_Font *f; int maxw; char s[256], out[96]; unsigned used; } CutText;
+static CutText cuts[32];
+static const char *cut_text(TTF_Font *f, const char *s, int maxw) {
+    size_t len = strlen(s);
+    if (len >= sizeof cuts[0].s) return s;
+    CutText *c = &cuts[0];
+    for (int i = 0; i < 32; i++) {
+        if (cuts[i].f == f && cuts[i].maxw == maxw && !strcmp(cuts[i].s, s)) { cuts[i].used = g_frame; return cuts[i].out; }
+        if (!cuts[i].f || cuts[i].used < c->used) c = &cuts[i];
+    }
+    c->f = f; c->maxw = maxw; c->used = g_frame;
+    memcpy(c->s, s, len + 1);
+    int w, h, ext, cnt = 0;
+    if (len < sizeof c->out && TTF_SizeUTF8(f, s, &w, &h) == 0 && w <= maxw) { memcpy(c->out, s, len + 1); return c->out; }
+    if (TTF_MeasureUTF8(f, s, maxw, &ext, &cnt) != 0) cnt = 0;
+    size_t n = 0;
+    for (int i = 0; i < cnt && n < len; i++) {
+        size_t k = n + 1;
+        while (k < len && (s[k] & 0xC0) == 0x80) k++;
+        if (k > sizeof c->out - 4) break;
+        n = k;
+    }
+    memcpy(c->out, s, n);
+    for (;;) {   /* quitar letras hasta que quepa con el "…" */
+        while (n > 0 && s[n - 1] == ' ') n--;
+        memcpy(c->out + n, "…", 4);
+        if (n == 0 || (TTF_SizeUTF8(f, c->out, &w, &h) == 0 && w <= maxw)) break;
+        do n--; while (n > 0 && (s[n] & 0xC0) == 0x80);
+    }
+    return c->out;
+}
+static int txt_cut(TTF_Font *f, const char *s, int x, int y, Uint32 col, int maxw) {
+    int w, h;
+    SDL_Texture *t = text_tex(f, cut_text(f, s, maxw), col, &w, &h);
+    if (!t) return 0;
+    if (w > maxw) w = maxw;   /* nunca se desplaza */
+    SDL_Rect src = { 0, 0, w, h }, d = { x, y, w, h };
+    SDL_RenderCopy(R, t, &src, &d);
+    return w;
 }
 static int txtw(TTF_Font *f, const char *s) { int w, h; return text_tex(f, s, 0xffffff, &w, &h) ? w : 0; }
 
@@ -254,18 +364,6 @@ static void vu_bar(int x, int y, int w, int h, int nseg, int c, int vertical, in
 }
 
 /* ---------- estilo Hi-Fi ---------- */
-static void cover_art(int x, int y, int sz, const char *seed) {
-    rrect(x, y, sz, sz, 7, CARD);
-    rrect_o(x, y, sz, sz, 7, CARDB);
-    int cx = x + sz / 2, cy = y + sz / 2, r = sz * 59 / 165;
-    unsigned hsh = 5381; for (const char *p = seed; *p; p++) hsh = hsh * 33 + (unsigned char)*p;
-    static const Uint32 pal[] = { ACCENT, C_BLUE, GREEN, 0xc9a4ff, 0xe5c07b };
-    disc(cx, cy, r, 0x111113);
-    ring(cx, cy, r * 96 / 118, CARDB);
-    ring(cx, cy, r * 74 / 118, CARDB);
-    disc(cx, cy, r * 52 / 118, pal[hsh % 5]);
-    disc(cx, cy, 4, BG);
-}
 static void meta_badges(const UiState *s, int x, int y) {
     char b[48];
     int w = txtw(b9, s->fmt) + 12;
@@ -332,29 +430,30 @@ static void draw_hifi(const UiState *s) {
     clear(BG);
     topbar(s, "Ahora suena", BG, GREY, TEXT, LINE);
     if (s->cur < 0) { nothing_playing(s, GREY); bottom_hints(252, BG, LINE, DIM); return; }
-    char t[128], ar[96], al[96];
+    char t[256], ar[96], al[96];
     tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
-    cover_art(18, 36, 165, al[0] ? al : t);
-    int x = 203, w = W - x - 18;
-    meta_badges(s, x, 36);
-    txt(b20, t, x, 56, 0xffffff, w, 0);
-    txt(f12, ar, x, 86, LIGHT, w, 0);
-    txt(f10, al, x, 104, GREY, w, 0);
-    progress(s, x, 130, w, CARDB, ACCENT, 0xffffff, GREY);
-    transport(s, x + (w - 140) / 2, 175, TEXT, GREY, TEXT, BG);
+    /* texto a la izquierda, controles arriba a la derecha y avance a todo el ancho sobre el vumetro */
+    int x = 18, tx = W - x - 135, w = tx - x - 16;
+    meta_badges(s, x, 42);
+    txt(b20, t, x, 68, 0xffffff, w, 0);
+    txt(f12, ar, x, 102, LIGHT, w, 0);
+    txt(f10, al, x, 124, GREY, w, 0);
+    transport(s, tx, 82, TEXT, GREY, TEXT, BG);
+    progress(s, x, 168, W - 2 * x, CARDB, ACCENT, 0xffffff, GREY);
     /* vumetro estereo con escala en dB */
-    int vx = 34, vw = W - vx - 36;
+    enum { SEGS = 54 };   /* 54 segmentos de 6 px + 2 de separacion = ancho exacto, hasta donde acaba el avance */
+    int vx = 32, vw = SEGS * 8 - 2;
     txt(f9, "L", 19, 205, GREY, 0, 0);
     txt(f9, "R", 19, 218, GREY, 0, 0);
-    vu_bar(vx, 210, vw, 7, 48, 0, 0, 0, 0x1f1f22);
-    vu_bar(vx, 223, vw, 7, 48, 1, 0, 0, 0x1f1f22);
+    vu_bar(vx, 210, vw, 7, SEGS, 0, 0, 0, 0x1f1f22);
+    vu_bar(vx, 223, vw, 7, SEGS, 1, 0, 0, 0x1f1f22);
     static const int marks[] = { -40, -30, -20, -12, -6, -3, 0 };
     for (int i = 0; i < 7; i++) {
         char m[8]; snprintf(m, sizeof m, "%d", marks[i]);
         int mx = vx + (int)(vw * (marks[i] + 48) / 48.0f);
         txt(f9, m, mx, 233, DIM, 0, 2);
     }
-    txt(f9, "dB", W - 16, 233, DIM, 0, 1);
+    txt(f9, "dB", 19, 233, DIM, 0, 0);
     bottom_hints(252, BG, LINE, DIM);
 }
 
@@ -373,7 +472,7 @@ static void hub(int cx, int cy, float ang) {
 static void draw_casete(const UiState *s) {
     clear(C_BG);
     topbar(s, "Cinta", C_BG, C_GREY, C_LABEL, 0);
-    char t[128], ar[96], al[96];
+    char t[256], ar[96], al[96];
     int playing = s->cur >= 0;
     if (playing) tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
     else { snprintf(t, sizeof t, "Cinta vacía"); ar[0] = al[0] = 0; }
@@ -460,7 +559,7 @@ static void draw_vinilo(const UiState *s) {
     clear(V_BG);
     topbar(s, "Tocadiscos", V_BG, LIGHT, TEXT, V_LINE);
     int playing = s->cur >= 0;
-    char t[128], ar[96], al[96];
+    char t[256], ar[96], al[96];
     if (playing) tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
     int cx = 128, cy = 138, R0 = 104;
     /* plato */
@@ -526,24 +625,43 @@ static void draw_library(const UiState *s) {
     rect(110, 23, 1, 201, LINE);
     static const char *menu[VIEW_COUNT] = { "Canciones", "Artistas", "Álbumes", "Carpetas" };
     for (int i = 0; i < VIEW_COUNT; i++) {
-        int y = 31 + i * 26, on = i == s->view;
+        int y = 29 + i * 24, on = i == s->view, foco = s->menu_focus && s->menu_sel == i;
         if (on) {
-            rrect(6, y, 98, 22, 5, s->menu_focus ? 0x2a2a30 : SELBG);
+            rrect(6, y, 98, 22, 5, foco ? 0x2a2a30 : SELBG);
             rect(6, y + 2, 2, 18, ACCENT);
-            if (s->menu_focus) rrect_o(6, y, 98, 22, 5, ACCENT);
         }
+        if (foco) rrect_o(6, y, 98, 22, 5, ACCENT);
         txt(on ? b10 : f10, menu[i], 16, y + 4, on ? 0xffffff : GREY, 0, 0);
     }
+    /* accion: volver a buscar las canciones sin cerrar la app */
+    {
+        int y = 29 + VIEW_COUNT * 24 + 4, foco = s->menu_focus && s->menu_sel == MENU_REFRESH;
+        rect(12, y - 4, 86, 1, LINE);
+        if (foco) { rrect(6, y, 98, 22, 5, 0x2a2a30); rrect_o(6, y, 98, 22, 5, ACCENT); }
+        txt(foco ? b10 : f10, "Actualizar", 16, y + 4, foco ? 0xffffff : GREY, 0, 0);
+    }
     /* autoria, siempre a la vista bajo el menu */
-    txt(f9, "Hecho por", 16, 140, DIM, 90, 0);
-    txt(f9, "Luis Alberto", 16, 152, GREY, 90, 0);
-    txt(f9, "Pino Contreras", 16, 164, GREY, 90, 0);
-    txt(f9, "github.com/", 16, 176, DIM, 90, 0);
-    txt(f9, "psicalberto", 16, 188, DIM, 90, 0);
+    txt(f9, "Hecho por", 16, 158, DIM, 90, 0);
+    txt(f9, "@nopi", 16, 170, GREY, 90, 0);
+    txt(f9, "github.com/", 16, 184, DIM, 90, 0);
+    txt(f9, "psicalberto", 16, 195, DIM, 90, 0);
     char cnt[32]; snprintf(cnt, sizeof cnt, "%d canciones", s->ntracks);
-    txt(f9, cnt, 16, 204, DIM, 0, 0);
+    txt(f9, cnt, 16, 209, DIM, 0, 0);
     /* lista */
     if (s->nitems == 0) txt(f10, s->ntracks ? "Carpeta vacía" : "No hay canciones en MUSIC", 290, 110, GREY, 0, 2);
+    /* solo se desplaza la fila elegida, y empieza desde el principio al llegar a ella */
+    static int m_sel = -1, m_view, m_track, m_type, m_n;
+    static unsigned m_start, m_last, m_lista;
+    unsigned lista = 5381;   /* en que lista estamos: al entrar en otra carpeta tambien se empieza de nuevo */
+    for (const char *p = s->crumb ? s->crumb : ""; *p; p++) lista = lista * 33 + (unsigned char)*p;
+    if (g_frame - m_last > 2 || lista != m_lista) m_sel = -2;   /* se vuelve de otra pantalla o cambia la lista */
+    m_last = g_frame; m_lista = lista;
+    if (s->nitems > 0 && s->sel < s->nitems) {
+        const LibItem *c = &s->items[s->sel];
+        int foco = s->menu_focus ? -1 : s->sel;
+        if (foco != m_sel || s->view != m_view || c->track != m_track || c->type != m_type || s->nitems != m_n) m_start = g_frame;
+        m_sel = foco; m_view = s->view; m_track = c->track; m_type = c->type; m_n = s->nitems;
+    }
     for (int r = 0; r < LIB_ROWS; r++) {
         int i = s->top + r;
         if (i >= s->nitems) break;
@@ -589,8 +707,16 @@ static void draw_library(const UiState *s) {
             tw = W - 155 - 40; ic_chevron(W - 24, y + 15, GREY);
             break; }
         }
-        txt(b10, it->label, tx, y + 1, tc, tw, 0);
-        txt(f9, sub, tx, y + 15, GREY, tw, 0);
+        const char *name = it->type == IT_TRACK ? lib_title(it->track) : it->label;
+        if (sel) {
+            g_mq0 = m_start;
+            txt(b10, name, tx, y + 1, tc, tw, 0);
+            txt(f9, sub, tx, y + 15, GREY, tw, 0);
+            g_mq0 = 0;
+        } else {
+            txt_cut(b10, name, tx, y + 1, tc, tw);
+            txt_cut(f9, sub, tx, y + 15, GREY, tw);
+        }
     }
     /* barra de reproduccion mini */
     rect(0, 224, W, 28, 0x121214);
@@ -608,7 +734,13 @@ static void draw_library(const UiState *s) {
     } else txt(f9, "Elige una canción y pulsa X", 14, 231, GREY, 0, 0);
     /* ayuda segun donde este el cursor */
     int x = 10, y = 256;
-    if (s->menu_focus) {
+    if (s->menu_focus && s->menu_sel == MENU_REFRESH) {
+        x = hint(x, y, B_CROSS, NULL, "Buscar canciones nuevas", DIM);
+        x = hint(x, y, B_UPDOWN, NULL, "Elegir vista", DIM);
+        x = hint(x, y, B_TRI, NULL, "Aleatorio", DIM);
+        if (s->cur >= 0) x = hint(x, y, B_TEXT, "SELECT", s->paused ? "Seguir" : "Pausa", DIM);
+        hint(x, y, B_TEXT, "START", "Ahora suena", DIM);
+    } else if (s->menu_focus) {
         x = hint(x, y, B_UPDOWN, NULL, "Elegir vista", DIM);
         x = hint(x, y, B_LEFTRIGHT, NULL, "Ir a la lista", DIM);
         x = hint(x, y, B_TRI, NULL, "Aleatorio", DIM);
@@ -675,7 +807,7 @@ void ui_message(const char *title, const char *sub) {
     if (sub && sub[0]) txt(f9, sub, W / 2, 160, GREY, 0, 2);
     /* autoria: discreta, al pie de la pantalla de inicio y de reposo */
     txt(f9, "Musica PSP " APP_VERSION, W / 2, 230, DIM, 0, 2);
-    txt(f9, "Luis Alberto Pino Contreras · github.com/psicalberto", W / 2, 245, DIM, 0, 2);
+    txt(f9, "@nopi · github.com/psicalberto", W / 2, 245, DIM, 0, 2);
 }
 /* ---------- panel del ecualizador (encima del estilo) ---------- */
 static void draw_eq(const UiState *s) {

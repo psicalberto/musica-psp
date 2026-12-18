@@ -4,7 +4,7 @@
 #include "library.h"
 #include "dsp.h"
 
-#define APP_VERSION "0.8.2"
+#define APP_VERSION "0.8.3"
 
 enum { STYLE_HIFI, STYLE_CASETE, STYLE_VINILO, STYLE_COUNT };
 enum { SCREEN_LIBRARY, SCREEN_PLAYING };
@@ -19,7 +19,7 @@ typedef struct {
     int style, screen;
     /* biblioteca */
     const LibItem *items;
-    int nitems, view, menu_focus;
+    int nitems, view, menu_focus, menu_sel;   /* menu_sel: fila del menu con el foco */
     const char *crumb;
     int qpos, qlen;
     /* vumetro (ultimo bloque de audio, 0..32767) */
@@ -30,6 +30,8 @@ typedef struct {
 } UiState;
 
 #define LIB_ROWS 6
+#define MENU_REFRESH VIEW_COUNT        /* fila "Actualizar" bajo las vistas */
+#define MENU_ROWS (VIEW_COUNT + 1)
 int ui_init(SDL_Renderer *r, const char *appdir);
 void ui_draw(const UiState *s, unsigned frame);
 void ui_message(const char *title, const char *sub);
