@@ -232,48 +232,16 @@ static void scan(const char *dir, int depth) {
 static int cmp(const void *a, const void *b) { return strcasecmp(a, b); }
 
 /* ---------- biblioteca guardada (biblioteca.txt en la carpeta de la app) ----------
- * Recorrer todas las carpetas de MUSIC en la Memory Stick es lo lento del arranque.
- * La lista de canciones se guarda junto con una "firma" barata: lo que hay en MUSIC y
- * en sus subcarpetas directas (nombre, tamano y fecha de cada cosa). Copiar canciones
- * a un album cambia la fecha de su carpeta, que aparece en la lista del artista, asi
- * que la firma cambia y se vuelve a buscar. Para cambios mas hondos (MUSIC/A/B/C/...)
- * basta mantener R al abrir la app. Si una cancion guardada ya no esta, la lista se
- * borra y el siguiente arranque busca de nuevo. */
+ * Recorrer todas las carpetas de MUSIC es lo lento de abrir la app (412 ms con 171
+ * canciones en la PSP real). La lista se guarda y al abrir se carga tal cual (~20 ms),
+ * sin comprobar si MUSIC cambio: comprobarlo costaba casi lo mismo que buscar (320 ms),
+ * porque hay que abrir cada carpeta de album. Para ver musica nueva: "Actualizar" en el
+ * menu de la biblioteca, o mantener R al abrir. Si una cancion guardada ya no esta, la
+ * lista se borra y el siguiente arranque busca de nuevo. */
 static char g_bibpath[300];
-#define BIB_MAGIC "MusicaPSP biblioteca 1"
-static unsigned bib_mix(unsigned h, unsigned v) { return (h ^ v) * 16777619u; }
-static unsigned bib_dir_sig(const char *dir, int depth, unsigned h) {
-    SceUID d = sceIoDopen(dir);
-    if (d < 0) return bib_mix(h, 0xD1AD);
-    SceIoDirent e;
-    memset(&e, 0, sizeof e);
-    while (sceIoDread(d, &e) > 0) {
-        if (e.d_name[0] != '.') {
-            for (const char *p = e.d_name; *p; p++) h = bib_mix(h, (unsigned char)*p);
-            const ScePspDateTime *t = &e.d_stat.sce_st_mtime;
-            h = bib_mix(h, (unsigned)e.d_stat.st_mode);
-            h = bib_mix(h, (unsigned)e.d_stat.st_size);
-            h = bib_mix(h, ((unsigned)t->year << 16) | ((unsigned)t->month << 8) | t->day);
-            h = bib_mix(h, ((unsigned)t->hour << 16) | ((unsigned)t->minute << 8) | t->second);
-            if (depth == 0 && FIO_S_ISDIR(e.d_stat.st_mode)) {
-                char p[PATH_LEN];
-                snprintf(p, sizeof p, "%s/%s", dir, e.d_name);
-                h = bib_dir_sig(p, 1, h);
-            }
-        }
-        memset(&e, 0, sizeof e);
-    }
-    sceIoDclose(d);
-    return bib_mix(h, 0xF1D);
-}
-static unsigned bib_signature(void) {
-    unsigned h = 2166136261u;
-    h = bib_dir_sig("ms0:/MUSIC", 0, h);
-    h = bib_dir_sig("ef0:/MUSIC", 0, h);
-    return h;
-}
-/* carga la lista guardada si su firma coincide; devuelve cuantas canciones o -1 */
-static int bib_load(unsigned sig) {
+#define BIB_MAGIC "MusicaPSP biblioteca 2"
+/* carga la lista guardada; devuelve cuantas canciones o -1 */
+static int bib_load(void) {
     SceUID f = sceIoOpen(g_bibpath, PSP_O_RDONLY, 0);
     if (f < 0) return -1;
     int size = (int)sceIoLseek(f, 0, PSP_SEEK_END);
@@ -283,11 +251,11 @@ static int bib_load(unsigned sig) {
     sceIoClose(f);
     if (!b || got != size) { free(b); return -1; }
     b[size] = 0;
-    unsigned fsig = 0; int n = -1, k = 0;
+    int n = -1, k = 0;
     char *line = b, *nl = strchr(line, '\n');
     if (nl) *nl = 0;
     if (strncmp(line, BIB_MAGIC " ", sizeof BIB_MAGIC) != 0 ||
-        sscanf(line + sizeof BIB_MAGIC, "%x %d", &fsig, &n) != 2 || fsig != sig || n < 0 || n > MAX_TRACKS) {
+        sscanf(line + sizeof BIB_MAGIC, "%d", &n) != 1 || n < 0 || n > MAX_TRACKS) {
         free(b); return -1;
     }
     while (nl && k < n) {
@@ -304,11 +272,11 @@ static int bib_load(unsigned sig) {
     free(b);
     return k == n ? n : -1;
 }
-static void bib_save(unsigned sig) {
+static void bib_save(void) {
     size_t cap = 64 + (size_t)ntracks * PATH_LEN, len = 0;
     char *b = malloc(cap);
     if (!b) return;
-    len += snprintf(b, cap, BIB_MAGIC " %08x %d\n", sig, ntracks);
+    len += snprintf(b, cap, BIB_MAGIC " %d\n", ntracks);
     for (int i = 0; i < ntracks; i++) len += snprintf(b + len, cap - len, "%s\n", tracks[i]);
     SceUID f = sceIoOpen(g_bibpath, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
     int ok = f >= 0 && sceIoWrite(f, b, len) == (int)len;
@@ -327,7 +295,7 @@ static void bib_check_missing(int i) {
         logmsg("falta %s: se buscara de nuevo al abrir la app", tracks[i]);
 }
 /* recorre MUSIC entera de nuevo y guarda la lista */
-static void search_tracks(unsigned sig, unsigned firma_ms, const char *por) {
+static void search_tracks(const char *por) {
     logmsg("buscando canciones (%s)...", por);
     ui_message("Buscando canciones…", ""); SDL_RenderPresent(g_ren);
     unsigned t0 = sceKernelGetSystemTimeLow();
@@ -335,11 +303,11 @@ static void search_tracks(unsigned sig, unsigned firma_ms, const char *por) {
     scan("ms0:/MUSIC", 0);
     scan("ef0:/MUSIC", 0); /* memoria interna de la PSP Go */
     qsort(tracks, ntracks, PATH_LEN, cmp);
-    logmsg("canciones encontradas: %d (firma %u ms, busqueda %u ms)", ntracks, firma_ms,
+    logmsg("canciones encontradas: %d (busqueda %u ms)", ntracks,
            (sceKernelGetSystemTimeLow() - t0) / 1000);
     /* si la consola se suspendio a mitad, la lista pudo quedar cortada: no se guarda */
     if (g_susp || g_woke) logmsg("suspension durante la busqueda: la lista no se guarda");
-    else bib_save(sig);
+    else bib_save();
 }
 
 /* ---------- audio ---------- */
@@ -535,9 +503,7 @@ static int refresh_library(int *qtmp) {
     char (*qpaths)[PATH_LEN] = qn > 0 ? malloc((size_t)qn * PATH_LEN) : NULL;
     if (qpaths) for (int i = 0; i < qn; i++) memcpy(qpaths[i], tracks[g_qorig[i]], PATH_LEN);
     QUNLOCK();
-    unsigned t0 = sceKernelGetSystemTimeLow();
-    unsigned sig = bib_signature();
-    search_tracks(sig, (sceKernelGetSystemTimeLow() - t0) / 1000, "Actualizar del menu");
+    search_tracks("Actualizar del menu");
     if (lib_init(tracks, ntracks) < 0) fatal("Sin memoria para la biblioteca", NULL);
     int t = path[0] ? find_track(path) : -1, q = 0, qp = 0;
     if (qpaths) {   /* misma cola, sin las canciones que ya no estan */
@@ -609,17 +575,14 @@ int main(int argc, char *argv[]) {
     snprintf(g_bibpath, sizeof g_bibpath, "%s/biblioteca.txt", appdir);
     {
         unsigned t0 = sceKernelGetSystemTimeLow();
-        unsigned sig = bib_signature();
-        unsigned t1 = sceKernelGetSystemTimeLow();
         SceCtrlData p0;
         sceCtrlPeekBufferPositive(&p0, 1);
         int forzar = (p0.Buttons & PSP_CTRL_RTRIGGER) != 0;   /* R al abrir: buscar de nuevo */
-        int n = forzar ? -1 : bib_load(sig);
+        int n = forzar ? -1 : bib_load();
         if (n >= 0) {
             ntracks = n;
-            logmsg("biblioteca guardada: %d canciones (firma %u ms, lectura %u ms)", n,
-                   (t1 - t0) / 1000, (sceKernelGetSystemTimeLow() - t1) / 1000);
-        } else search_tracks(sig, (t1 - t0) / 1000, forzar ? "R al abrir" : "no hay lista guardada o cambio MUSIC");
+            logmsg("biblioteca guardada: %d canciones (lectura %u ms)", n, (sceKernelGetSystemTimeLow() - t0) / 1000);
+        } else search_tracks(forzar ? "R al abrir" : "no hay lista guardada o no vale");
     }
     if (lib_init(tracks, ntracks) < 0) fatal("Sin memoria para la biblioteca", NULL);
     /* del tamano maximo: con "Actualizar" la lista puede crecer */
