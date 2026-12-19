@@ -842,6 +842,13 @@ int main(int argc, char *argv[]) {
         st.kbps = g_kbps; st.rate = g_rate; st.src_rate = g_srate; st.bits = g_bits; st.chans = g_chans;
         if (frame % 120 == 0) st.battery = scePowerIsBatteryExist() ? scePowerGetBatteryLifePercent() : -1;
 
+        /* estilo vidrio a 30 fps: se dibuja un fotograma de cada dos y en el otro solo se
+           espera el refresco (los botones se siguen leyendo a 60 Hz). Ahorra CPU y batería. */
+        if (st.screen == SCREEN_PLAYING && st.style == STYLE_VIDRIO && (frame & 1)) {
+            frame++;
+            sceDisplayWaitVblankStart();
+            continue;
+        }
 #ifdef PERF
         static unsigned fsum = 0, fmax = 0, fn = 0, lastsc = 99, lastst = 99;
         unsigned ft0 = sceKernelGetSystemTimeLow();

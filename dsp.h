@@ -28,4 +28,10 @@ void dsp_reset(void);
 
 /* ultimo bloque: nivel RMS y pico por canal (0..32767) */
 extern volatile int dsp_rms[2], dsp_peak[2];
+/* las ultimas DSP_SCOPE muestras estereo ya procesadas (intercaladas L,R), para el
+ * espectro y las ondas del estilo vidrio; dsp_scope_seq sube con cada bloque.
+ * Se escribe en el hilo de audio sin cerrojo: un bloque a medias solo se ve un instante. */
+#define DSP_SCOPE 1024
+extern short dsp_scope[DSP_SCOPE * 2];
+extern volatile unsigned dsp_scope_seq;
 #endif

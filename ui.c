@@ -336,6 +336,11 @@ static float vu_norm(int v) {          /* -48 dB .. 0 dB -> 0..1 */
 }
 static void vu_update(const UiState *s) {
     int live = s->cur >= 0 && !s->paused;
+    static unsigned last;   /* fotogramas de 60 Hz desde la ultima vez: a 30 fps cae igual de rapido */
+    int st = (int)(g_frame - last); last = g_frame;
+    if (st < 1) st = 1;
+    if (st > 4) st = 4;
+    for (int k = 0; k < st; k++)
     for (int c = 0; c < 2; c++) {
         float r = live ? vu_norm(s->vu_rms[c]) : 0, p = live ? vu_norm(s->vu_peak[c]) : 0;
         vu_lv[c] = r > vu_lv[c] ? vu_lv[c] + (r - vu_lv[c]) * 0.6f : vu_lv[c] - 0.02f;   /* sube rapido, baja suave */
@@ -615,6 +620,383 @@ static void draw_vinilo(const UiState *s) {
     bottom_hints(252, V_BG, V_LINE, LIGHT);
 }
 
+/* ---------- estilo vidrio: graficos neon sobre vidrio oscuro, a pantalla completa ----------
+ * Todo se dibuja con SDL_RenderGeometry en tandas (una llamada por cada ~500 vertices).
+ * El espectro sale de una FFT de 1024 puntos sobre la copia del ultimo bloque de audio
+ * (dsp_scope), calculada solo cuando llega un bloque nuevo y solo con este estilo a la vista. */
+#define VD_TOPBG  0x050a26
+#define VD_BOTBG  0x04081e
+#define VD_CY     0x82dcff   /* celeste */
+#define VD_CB     0x5aa0ff   /* azul claro */
+#define VD_VI     0xc878ff   /* violeta */
+#define VD_TL     0x96c8ff   /* texto azulado */
+static SDL_Color vc(Uint32 c, int a) { return g_col((Uint8)(c >> 16), (Uint8)(c >> 8), (Uint8)c, (Uint8)(a < 0 ? 0 : a > 255 ? 255 : a)); }
+static void b_room(int nv) { if (g_nv + nv > GEO_MAXV || g_ni + nv * 2 > GEO_MAXV * 6) g_draw(R); }
+static void b_rect(float x, float y, float w, float h, SDL_Color c) {
+    b_room(4);
+    int a = g_vert(x, y, c), b = g_vert(x + w, y, c), d = g_vert(x + w, y + h, c), e = g_vert(x, y + h, c);
+    g_tri(a, b, d); g_tri(a, d, e);
+}
+static void b_vgrad(float x, float y, float w, float h, SDL_Color top, SDL_Color bot) {
+    b_room(4);
+    int a = g_vert(x, y, top), b = g_vert(x + w, y, top), d = g_vert(x + w, y + h, bot), e = g_vert(x, y + h, bot);
+    g_tri(a, b, d); g_tri(a, d, e);
+}
+static void b_line(float x1, float y1, float x2, float y2, float w, SDL_Color c) { b_room(4); g_quadline(x1, y1, x2, y2, w, c); }
+
+/* fondo: azul muy oscuro con una luz azul intensa "detras del vidrio" y un reflejo diagonal.
+ * Malla de 16 x 10 con color por vertice: el chip grafico funde los colores. */
+static void vd_background(float pulse) {
+    enum { NX = 16, NY = 11 };
+    static const float ys[NY] = { 0, 22, 50, 80, 110, 140, 170, 200, 230, 252, 272 };
+    /* intensidades de cada vertice, calculadas una sola vez; por fotograma solo se escala la luz */
+    static float m1[NY][NX + 1], m2[NY][NX + 1], mr[NY][NX + 1];
+    static int ready = 0;
+    if (!ready) {
+        for (int r = 0; r < NY; r++)
+            for (int i = 0; i <= NX; i++) {
+                float u = (float)i / NX, v = ys[r] / H;
+                float dx = u - 0.55f, dy = (v - 0.42f) * 0.8f, g1 = 1 - sqrtf(dx * dx + dy * dy) * 1.5f;
+                float ex = u - 0.10f, ey = (v - 0.95f) * 0.9f, g2 = 1 - sqrtf(ex * ex + ey * ey) * 2.2f;
+                float rf = 1 - fabsf(u * 0.55f + v * 0.45f - 0.38f) * 9;
+                m1[r][i] = g1 < 0 ? 0 : g1 * g1; m2[r][i] = g2 < 0 ? 0 : g2 * g2; mr[r][i] = rf < 0 ? 0 : rf * 0.5f;
+            }
+        ready = 1;
+    }
+    for (int r = 0; r + 1 < NY; r++) {
+        b_room((NX + 1) * 2 + 8);
+        int base = g_nv;
+        for (int k = 0; k < 2; k++) {
+            float y = ys[r + k];
+            for (int i = 0; i <= NX; i++) {
+                float x = W * (float)i / NX, v = y / H;
+                SDL_Color c;
+                if (y <= 22) c = vc(VD_TOPBG, 255);
+                else if (y >= 252) c = vc(VD_BOTBG, 255);
+                else {
+                    float g1 = m1[r + k][i] * pulse, g2 = m2[r + k][i], rf = mr[r + k][i];
+                    c = g_col((Uint8)(5 + 14 * g1 + 8 * g2 + 10 * rf), (Uint8)(10 + 30 * g1 + 14 * g2 + 16 * rf),
+                              (Uint8)(38 + 95 * g1 + 50 * g2 + 30 * rf - 10 * v), 255);
+                }
+                g_vert(x, y, c);
+            }
+        }
+        for (int i = 0; i < NX; i++) {
+            int a = base + i, b = a + 1, d = base + NX + 1 + i + 1, e = base + NX + 1 + i;
+            g_tri(a, b, d); g_tri(a, d, e);
+        }
+    }
+    g_draw(R);
+}
+
+/* FFT compleja de 1024 puntos (radix 2, en su sitio) */
+#define VD_N 1024
+static float vd_re[VD_N], vd_im[VD_N], vd_win[VD_N], vd_cos[VD_N / 2], vd_sin[VD_N / 2];
+static short vd_rev[VD_N];
+static void vd_fft_init(void) {
+    for (int i = 0; i < VD_N; i++) {
+        vd_win[i] = 0.5f - 0.5f * cosf(2 * (float)M_PI * i / (VD_N - 1));
+        int r = 0; for (int b = 0; b < 10; b++) if (i & (1 << b)) r |= 1 << (9 - b);
+        vd_rev[i] = (short)r;
+    }
+    for (int i = 0; i < VD_N / 2; i++) { vd_cos[i] = cosf(2 * (float)M_PI * i / VD_N); vd_sin[i] = -sinf(2 * (float)M_PI * i / VD_N); }
+}
+static void vd_fft(void) {
+    for (int i = 0; i < VD_N; i++) if (vd_rev[i] > i) {
+        float t = vd_re[i]; vd_re[i] = vd_re[vd_rev[i]]; vd_re[vd_rev[i]] = t;
+        t = vd_im[i]; vd_im[i] = vd_im[vd_rev[i]]; vd_im[vd_rev[i]] = t;
+    }
+    for (int len = 2; len <= VD_N; len <<= 1) {
+        int half = len >> 1, step = VD_N / len;
+        for (int i = 0; i < VD_N; i += len)
+            for (int j = 0; j < half; j++) {
+                float wr = vd_cos[j * step], wi = vd_sin[j * step];
+                int a = i + j, b = a + half;
+                float xr = vd_re[b] * wr - vd_im[b] * wi, xi = vd_re[b] * wi + vd_im[b] * wr;
+                vd_re[b] = vd_re[a] - xr; vd_im[b] = vd_im[a] - xi;
+                vd_re[a] += xr; vd_im[a] += xi;
+            }
+    }
+}
+#define VD_BARS 80
+static float vd_bar[VD_BARS], vd_cap[VD_BARS];
+static int vd_lo[VD_BARS], vd_hi[VD_BARS], vd_rate;
+static float vd_tilt[VD_BARS];   /* dB que se suman a cada banda (la musica cae en los agudos) */
+/* ondas mini: pico de cada bloque (~23 ms), los ultimos 44 bloques = ~1 s */
+#define VD_MINI 44
+static float vd_mini[2][VD_MINI];
+static unsigned vd_seq;
+/* bandas logaritmicas de 40 Hz a 16 kHz sobre los bins de la FFT */
+static void vd_bands(int rate) {
+    vd_rate = rate;
+    for (int b = 0; b < VD_BARS; b++) {
+        float f0 = 40.0f * powf(400.0f, (float)b / VD_BARS), f1 = 40.0f * powf(400.0f, (float)(b + 1) / VD_BARS);
+        int lo = (int)(f0 * VD_N / rate), hi = (int)(f1 * VD_N / rate);
+        if (lo < 1) lo = 1;
+        if (hi < lo) hi = lo;
+        if (hi > VD_N / 2 - 1) hi = VD_N / 2 - 1;
+        if (lo > hi) lo = hi;
+        vd_lo[b] = lo; vd_hi[b] = hi;
+        vd_tilt[b] = 3.0f * log2f(40.0f * powf(400.0f, (b + 0.5f) / VD_BARS) / 1000.0f);
+    }
+}
+static void vd_spectrum(const UiState *s) {
+    static int init = 0;
+    if (!init) { vd_fft_init(); init = 1; }
+    int rate = s->rate > 0 ? s->rate : 44100;
+    if (rate != vd_rate) vd_bands(rate);
+    int live = s->cur >= 0 && !s->paused;
+    static unsigned last;
+    int st = (int)(g_frame - last); last = g_frame;   /* fotogramas de 60 Hz transcurridos */
+    if (st < 1) st = 1;
+    if (st > 4) st = 4;
+    /* ondas mini: el pico del ultimo bloque, uno por dibujo (~1,5 s a la vista) */
+    for (int c = 0; c < 2; c++) {
+        memmove(vd_mini[c], vd_mini[c] + 1, (VD_MINI - 1) * sizeof(float));
+        vd_mini[c][VD_MINI - 1] = live ? sqrtf(s->vu_peak[c] / 32767.0f) : 0;
+    }
+    unsigned seq = dsp_scope_seq;
+    float target[VD_BARS];
+    int fresh = live && seq - vd_seq >= 2;   /* la FFT, cada dos bloques (~21 por segundo) */
+    if (fresh) {
+        vd_seq = seq;
+        for (int i = 0; i < VD_N; i++) { vd_re[i] = (dsp_scope[2 * i] + dsp_scope[2 * i + 1]) * 0.5f * vd_win[i]; vd_im[i] = 0; }
+        vd_fft();
+        const float full = 32768.0f * VD_N / 4;   /* seno a fondo de escala con ventana de Hann */
+        for (int b = 0; b < VD_BARS; b++) {
+            float m = 0;
+            for (int k = vd_lo[b]; k <= vd_hi[b]; k++) { float p = vd_re[k] * vd_re[k] + vd_im[k] * vd_im[k]; if (p > m) m = p; }
+            float db = 10.0f * log10f(m / (full * full) + 1e-12f) + vd_tilt[b];
+            float t = (db + 52.0f) / 40.0f;        /* -52..-12 dB: la musica real llena la altura */
+            target[b] = t < 0 ? 0 : t > 1 ? 1 : t;
+        }
+    }
+    for (int b = 0; b < VD_BARS; b++) {
+        float t = fresh ? target[b] : -1;
+        if (t > vd_bar[b]) vd_bar[b] += (t - vd_bar[b]) * 0.7f;   /* sube rapido */
+        else if ((vd_bar[b] -= (live ? 0.022f : 0.05f) * st) < 0) vd_bar[b] = 0;
+        if (vd_bar[b] > vd_cap[b]) vd_cap[b] = vd_bar[b];
+        else if ((vd_cap[b] -= 0.008f * st) < 0) vd_cap[b] = 0;
+    }
+}
+
+/* historial de la onda: una columna cada 4 fotogramas (~10 s a la vista) */
+#define VD_COLS 148
+static float vd_amp[2][VD_COLS];
+static unsigned char vd_flash[VD_COLS];
+static int vd_sec[VD_COLS];
+static unsigned vd_colid[VD_COLS], vd_nextid;
+static void vd_history(const UiState *s) {
+    static float acc[2], avg;
+    static int last_cur = -2, last_pos = 0, since_flash;
+    static unsigned last_push;
+    if (s->cur != last_cur || s->pos < last_pos - 1) {   /* otra cancion, o la misma desde antes: empezar limpio */
+        last_cur = s->cur;
+        memset(vd_mini, 0, sizeof vd_mini);
+        memset(vd_amp, 0, sizeof vd_amp); memset(vd_flash, 0, sizeof vd_flash);
+        for (int i = 0; i < VD_COLS; i++) vd_sec[i] = -1;
+        avg = 0; acc[0] = acc[1] = 0; last_push = g_frame;
+    }
+    last_pos = s->pos;
+    if (s->cur < 0 || s->paused) return;
+    for (int c = 0; c < 2; c++) { float a = s->vu_peak[c] / 32767.0f; if (a > acc[c]) acc[c] = a; }
+    if (g_frame - last_push < 4) return;   /* una columna cada 4 fotogramas de 60 Hz, a 30 o 60 fps */
+    last_push = g_frame;
+    memmove(vd_amp[0], vd_amp[0] + 1, (VD_COLS - 1) * sizeof(float));
+    memmove(vd_amp[1], vd_amp[1] + 1, (VD_COLS - 1) * sizeof(float));
+    memmove(vd_flash, vd_flash + 1, VD_COLS - 1);
+    memmove(vd_sec, vd_sec + 1, (VD_COLS - 1) * sizeof(int));
+    memmove(vd_colid, vd_colid + 1, (VD_COLS - 1) * sizeof(unsigned));
+    float m = 0;
+    for (int c = 0; c < 2; c++) { vd_amp[c][VD_COLS - 1] = sqrtf(acc[c]); if (acc[c] > m) m = acc[c]; acc[c] = 0; }
+    /* destello en los golpes: bien por encima del nivel reciente */
+    since_flash++;
+    vd_flash[VD_COLS - 1] = m > 0.3f && m > avg * 1.6f && since_flash > 12;
+    if (vd_flash[VD_COLS - 1]) since_flash = 0;
+    avg = avg * 0.9f + m * 0.1f;
+    vd_sec[VD_COLS - 1] = s->pos;
+    vd_colid[VD_COLS - 1] = vd_nextid++;
+}
+/* brillo del vidrio: reflejo fijo bajo la barra de arriba y un destello diagonal
+ * que cruza lento (~9 s); se suma a lo de abajo, son solo 3 cuadrilateros */
+static void vd_shine(const UiState *s) {
+    SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_ADD);
+    b_vgrad(0, 23, W, 34, vc(0x6496ff, 26), vc(0x6496ff, 0));
+    b_rect(0, 23, W, 1, vc(0x8cbeff, 70));
+    static unsigned t0;
+    unsigned t = (g_frame - t0) % 540;           /* 540 fotogramas = 9 s a 60 fps */
+    if (t < 200) {                                 /* cruza en ~3,3 s y descansa */
+        float u = t / 200.0f, cx = -120 + u * (W + 240), sk = 90, w = 46;
+        int a = (int)(34 * sinf(u * (float)M_PI));
+        SDL_Color in = vc(0xa0c8ff, a), out = vc(0xa0c8ff, 0);
+        b_room(6);
+        int p0 = g_vert(cx - w + sk, 24, out), p1 = g_vert(cx + sk, 24, in), p2 = g_vert(cx + w + sk, 24, out);
+        int q0 = g_vert(cx - w - sk, 251, out), q1 = g_vert(cx - sk, 251, in), q2 = g_vert(cx + w - sk, 251, out);
+        g_tri(p0, p1, q1); g_tri(p0, q1, q0); g_tri(p1, p2, q2); g_tri(p1, q2, q1);
+    }
+    (void)s;
+    g_draw(R);
+    SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
+}
+static unsigned vd_hash(unsigned x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
+
+static void draw_vidrio(const UiState *s) {
+    g_reset();
+    vd_spectrum(s);
+    /* la luz de detras del vidrio late con los graves */
+    static float pulse = 0;
+    float bass = (vd_bar[4] + vd_bar[8] + vd_bar[12] + vd_bar[16]) * 0.25f;
+    pulse += (bass - pulse) * (bass > pulse ? 0.35f : 0.06f);
+    vd_background(0.8f + 0.45f * pulse);
+    vd_shine(s);
+    topbar(s, "Ahora suena", VD_TOPBG, VD_TL, TEXT, 0x16245a);
+    vd_history(s);
+    int playing = s->cur >= 0;
+
+    /* --- izquierda: medidores L/R por segmentos --- */
+    for (int c = 0; c < 2; c++) {
+        int x0 = 14 + c * 20, n = 22, pki = vu_pk[c] > 0.02f ? (int)(vu_pk[c] * n) : -1;
+        for (int k = 0; k < n; k++) {
+            float yb = 160 - k * 6.0f;
+            int on = (k + 0.5f) / n <= vu_lv[c];
+            b_rect(x0, yb - 4, 13, 4, vc(k == pki ? 0xffffff : VD_CY, on || k == pki ? 235 : 40));
+        }
+    }
+    /* --- centro: lineas de tiempo y onda estereo de puntos --- */
+    const int X0 = 72, X1 = 368;
+    const float CW = (X1 - X0) / (float)VD_COLS;
+    char lab[8][8]; int labx[8], nlab = 0;
+    for (int i = 1; i < VD_COLS; i++)
+        if (vd_sec[i] >= 0 && vd_sec[i] != vd_sec[i - 1] && vd_sec[i] % 2 == 0) {
+            float x = X0 + i * CW;
+            b_rect(x, 36, 1, 104, vc(VD_CB, 60));
+            if (nlab < 8 && x < X1 - 24) { fmt_time(lab[nlab], sizeof lab[0], vd_sec[i]); labx[nlab++] = (int)x + 3; }
+        }
+    b_rect(X1, 30, 1.5f, 116, vc(0xc8ebff, 200));   /* ahora */
+    for (int c = 0; c < 2; c++) {
+        float cy = c ? 114 : 62;
+        b_rect(X0, cy, X1 - X0, 1, vc(VD_CB, 55));
+        /* cada columna es una franja vertical: brillante al centro y desvanecida en las
+           puntas (2 cuadrilateros, 6 vertices; antes 3 puntos = 12). Alto y brillo varian
+           un poco por columna, para que se vea granulado como los puntos. */
+        for (int i = 0; i < VD_COLS; i++) {
+            float a = vd_amp[c][i];
+            if (a <= 0.01f) continue;
+            unsigned h = vd_hash(vd_colid[i] * 2 + c);
+            float x = X0 + i * CW, up = a * 21.0f * (0.65f + (h & 255) / 730.0f), dn = a * 21.0f * (0.65f + ((h >> 8) & 255) / 730.0f);
+            SDL_Color mid = vc(VD_CB, 150 + (int)((h >> 16) & 90)), end = vc(VD_CB, 0);
+            b_room(6);
+            int t0 = g_vert(x, cy - up, end), t1 = g_vert(x + 1.5f, cy - up, end);
+            int m0 = g_vert(x, cy, mid), m1 = g_vert(x + 1.5f, cy, mid);
+            int d0 = g_vert(x, cy + dn, end), d1 = g_vert(x + 1.5f, cy + dn, end);
+            g_tri(t0, t1, m1); g_tri(t0, m1, m0); g_tri(m0, m1, d1); g_tri(m0, d1, d0);
+        }
+    }
+    g_draw(R);
+    SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_ADD);   /* brillo: se suma a lo de abajo */
+    for (int i = 0; i < VD_COLS; i++) if (vd_flash[i]) {
+        float x = X0 + i * CW + 0.75f;
+        b_rect(x - 2, 38, 4, 102, vc(0xaaf0ff, 50));
+        b_rect(x - 1, 38, 2, 102, vc(0xaaf0ff, 110));
+        b_rect(x - 0.4f, 38, 0.8f, 102, vc(0xffffff, 255));
+    }
+    g_draw(R);
+    SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
+    for (int i = 0; i < nlab; i++) txt(f9, lab[i], labx[i], 24, VD_TL, 0, 0);
+
+    /* --- derecha: dos ondas mini (del ultimo bloque) y anillo del espectro --- */
+    const int RX0 = 384, RX1 = 472;
+    if (playing) {                              /* ~1 s de historia: el mas nuevo a la derecha */
+        for (int i = 0; i < VD_MINI; i++) {     /* envolvente suave rellena, canal izquierdo */
+            float a = (i > 0 ? (vd_mini[0][i] + vd_mini[0][i - 1]) * 0.5f : vd_mini[0][i]);
+            a = 1 + a * 10;
+            b_rect(RX0 + i * 2, 40 - a, 2, 2 * a, vc(VD_CY, 150));
+        }
+        for (int i = 0; i < VD_MINI; i++) {     /* picos, canal derecho */
+            float a = 1 + vd_mini[1][i] * 14;
+            b_rect(RX0 + i * 2 + 0.5f, 72 - a, 1, 2 * a, vc(VD_CB, 220));
+        }
+    }
+    b_rect(RX0, 54, RX1 - RX0, 1, vc(VD_CB, 80));
+    b_rect(RX0, 88, RX1 - RX0, 1, vc(VD_CB, 80));
+    {
+        const float cx = 428, cy = 164, r0 = 25;
+        enum { SP = 48 };
+        float tx[SP], ty[SP];
+        static float spin = 0, rc[SP], rs[SP], dc[40], ds[40], dr[40];
+        static int ready = 0;
+        if (!ready) {                                        /* senos y cosenos una sola vez */
+            for (int i = 0; i < SP; i++) { float ang = 2 * (float)M_PI * i / SP - (float)M_PI / 2; rc[i] = cosf(ang); rs[i] = sinf(ang); }
+            for (int i = 0; i < 40; i++) {
+                unsigned h = vd_hash(i * 7 + 3);
+                float ang = 2 * (float)M_PI * (h & 1023) / 1024.0f;
+                dc[i] = cosf(ang); ds[i] = sinf(ang); dr[i] = r0 - 2 - ((h >> 10) & 7);
+            }
+            ready = 1;
+        }
+        static unsigned last_spin;
+        if (playing && !s->paused) spin += 0.004f * (float)(g_frame - last_spin > 4 ? 4 : g_frame - last_spin);
+        last_spin = g_frame;
+        for (int i = 0; i < SP; i++) {
+            int j = i < SP / 2 ? i : SP - 1 - i;            /* simetrico: graves arriba */
+            float v = vd_bar[j * (VD_BARS - 8) / (SP / 2)];
+            float rr = r0 + 2 + v * v * 18;
+            tx[i] = cx + rc[i] * rr; ty[i] = cy + rs[i] * rr;
+            b_line(cx + rc[i] * r0, cy + rs[i] * r0, tx[i], ty[i], 1, vc(VD_VI, 110));
+        }
+        for (int i = 0; i < SP; i++) b_line(tx[i], ty[i], tx[(i + 1) % SP], ty[(i + 1) % SP], 1.2f, vc(VD_VI, 230));
+        float sc = cosf(spin), ss = sinf(spin);             /* giro lento: una rotacion por fotograma */
+        for (int i = 0; i < 40; i++) {
+            float c = dc[i] * sc - ds[i] * ss, sn = ds[i] * sc + dc[i] * ss;
+            b_rect(cx + c * dr[i] - 0.7f, cy + sn * dr[i] - 0.7f, 1.4f, 1.4f, vc(0xe6b4ff, 210));
+        }
+    }
+    g_draw(R);
+
+    /* --- espectro rosa abajo, a todo el ancho --- */
+    SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_ADD);
+    const float base = 249, maxh = 34, step = 468.0f / VD_BARS;
+    for (int b = 0; b < VD_BARS; b++) {
+        float h = vd_bar[b] * maxh, x = 6 + b * step;
+        if (h < 1) h = 1;
+        b_rect(x - 1, base - h - 1, 4.2f, h + 1, vc(0xff40c0, 40));                     /* halo */
+        b_vgrad(x, base - h, 2.2f, h, vc(0xffb4fa, 255), vc(0xeb28c8, 170));          /* barra */
+        float ch = vd_cap[b] * maxh;
+        if (ch > 2) b_rect(x, base - ch - 2, 2.2f, 1.2f, vc(0xffebff, 230));          /* punta */
+    }
+    b_rect(0, base, W, 1, vc(0xff78e6, 160));
+    g_draw(R);
+    SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
+
+    /* --- textos e iconos --- */
+    txt(b9, "L", 17, 163, VD_TL, 0, 0);
+    txt(b9, "R", 37, 163, VD_TL, 0, 0);
+    ic_next(14, 190, 9, VD_CY, -1);
+    ring(32, 190, 8, VD_CY);
+    if (s->paused || !playing) ic_play(32, 190, 8, VD_CY); else ic_pause(32, 190, 8, VD_CY);
+    ic_next(50, 190, 9, VD_CY, 1);
+    if (!playing) {
+        txt(b10, "Nada sonando", (X0 + X1) / 2, 80, TEXT, 0, 2);
+        txt(f9, s->qlen > 0 ? "X: reproducir la lista  ·  START: biblioteca" : "Pulsa START para ir a la biblioteca", (X0 + X1) / 2, 98, VD_TL, 0, 2);
+    } else {
+        char t[256], ar[96], al[96], b[64], k[16];
+        tinfo(s->cur, t, sizeof t, ar, sizeof ar, al, sizeof al);
+        progress(s, X0, 151, X1 - X0, 0x2a3f8a, 0xdcf5ff, 0xebfaff, 0xd2ebff);
+        /* el titulo deja ~100 px a su derecha para el formato, justo despues del nombre */
+        int tw = txt(b20, t, X0, 168, 0xffffff, X1 - X0 - 104, 0);
+        int fx = X0 + tw + 12;
+        snprintf(b, sizeof b, "%s%s%s", ar, ar[0] && al[0] ? "  ·  " : "", al);
+        txt(f10, b, X0 + 2, 196, 0xbedcff, X1 - X0 - 6, 0);
+        fmt_khz(k, sizeof k, s->src_rate ? s->src_rate : s->rate);
+        if (s->bits) snprintf(b, sizeof b, "%s · %d bit", s->fmt, s->bits);
+        else snprintf(b, sizeof b, "%s · %d kbps", s->fmt, s->kbps);
+        txt(b9, b, fx, 171, VD_TL, 0, 0);
+        snprintf(b, sizeof b, "%s · %s", k, s->chans == 2 ? "estéreo" : "mono");
+        txt(f9, b, fx, 184, VD_TL, 0, 0);
+    }
+    bottom_hints(252, VD_BOTBG, 0, VD_TL);
+}
+
 /* ---------- biblioteca ---------- */
 static void ic_folder(int x, int y, Uint32 c) { rrect(x, y + 3, 22, 17, 2, c); rrect(x, y, 10, 6, 2, c); }
 static void ic_chevron(int x, int cy, Uint32 c) { thickLineRGBA(R, x, cy - 4, x + 4, cy, 2, RGB(c)); thickLineRGBA(R, x + 4, cy, x, cy + 4, 2, RGB(c)); }
@@ -855,6 +1237,7 @@ void ui_draw(const UiState *s, unsigned frame) {
     else {
         if (s->style == STYLE_CASETE) draw_casete(s);
         else if (s->style == STYLE_VINILO) draw_vinilo(s);
+        else if (s->style == STYLE_VIDRIO) draw_vidrio(s);
         else draw_hifi(s);
         if (s->eq_open) draw_eq(s);
     }

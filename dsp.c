@@ -23,6 +23,8 @@ const EqPreset eq_presets[] = {
 const int eq_npresets = sizeof eq_presets / sizeof eq_presets[0];
 
 volatile int dsp_rms[2], dsp_peak[2];
+short dsp_scope[DSP_SCOPE * 2];
+volatile unsigned dsp_scope_seq;
 
 static volatile int g_db[EQ_BANDS];
 static volatile unsigned g_ver = 1;          /* sube cada vez que cambian las ganancias */
@@ -56,7 +58,7 @@ void dsp_set_boost(int db) {
     g_ver++;
 }
 int dsp_busy(void) { return nactive > 0 || g_boost > 0; }
-void dsp_reset(void) { memset(st, 0, sizeof st); memset(last_in, 0, sizeof last_in); }
+void dsp_reset(void) { memset(st, 0, sizeof st); memset(last_in, 0, sizeof last_in); memset(dsp_scope, 0, sizeof dsp_scope); }
 
 /* formulas de Robert Bristow-Johnson ("Audio EQ Cookbook") */
 static void design(int b, int gain, int rate) {
@@ -211,4 +213,11 @@ void dsp_process(short *buf, int frames, int rate, int meter) {
         dsp_peak[c] = pk[c] > 32767 ? 32767 : pk[c];
         dsp_rms[c] = frames > 0 ? (int)sqrtf(sum[c] / frames) : 0;
     }
+    /* copia para el espectro: ~4 KB por bloque, nada al lado del ecualizador */
+    if (frames >= DSP_SCOPE) memcpy(dsp_scope, buf + 2 * (frames - DSP_SCOPE), sizeof dsp_scope);
+    else if (frames > 0) {
+        memmove(dsp_scope, dsp_scope + 2 * frames, (DSP_SCOPE - frames) * 2 * sizeof(short));
+        memcpy(dsp_scope + 2 * (DSP_SCOPE - frames), buf, frames * 2 * sizeof(short));
+    }
+    dsp_scope_seq++;
 }
