@@ -1,4 +1,29 @@
+# Compilación
 *.o
 *.elf
 *.prx
 PARAM.SFO
+EBOOT.PBP
+
+# Archivos que la app escribe en la consola o en PPSSPP
+ajustes.txt
+biblioteca.txt
+log.txt
+log_anterior.txt
+perf.txt
+
+# Música de prueba y capturas: no se suben
+*.mp3
+*.ogg
+*.flac
+*.wav
+capturas/
+*.png
+!ICON0.PNG
+
+# Editores y sistema
+*~
+.*.swp
+.vscode/
+.DS_Store
+MusicaLuz.S

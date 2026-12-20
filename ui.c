@@ -1023,12 +1023,12 @@ static void draw_library(const UiState *s) {
         txt(foco ? b10 : f10, "Actualizar", 16, y + 4, foco ? 0xffffff : GREY, 0, 0);
     }
     /* autoria, siempre a la vista bajo el menu */
-    txt(f9, "Hecho por", 16, 158, DIM, 90, 0);
-    txt(f9, "@nopi", 16, 170, GREY, 90, 0);
-    txt(f9, "github.com/", 16, 184, DIM, 90, 0);
-    txt(f9, "psicalberto", 16, 195, DIM, 90, 0);
+    txt(f9, "@nopi", 16, 158, GREY, 90, 0);
+    txt(f9, "github.com/", 16, 172, DIM, 90, 0);
+    txt(f9, "psicalberto/", 16, 183, DIM, 90, 0);
+    txt(f9, "musica-psp", 16, 194, DIM, 90, 0);
     char cnt[32]; snprintf(cnt, sizeof cnt, "%d canciones", s->ntracks);
-    txt(f9, cnt, 16, 209, DIM, 0, 0);
+    txt(f9, cnt, 16, 208, DIM, 0, 0);
     /* lista */
     if (s->nitems == 0) txt(f10, s->ntracks ? "Carpeta vacía" : "No hay canciones en MUSIC", 290, 110, GREY, 0, 2);
     /* solo se desplaza la fila elegida, y empieza desde el principio al llegar a ella */
@@ -1189,7 +1189,7 @@ void ui_message(const char *title, const char *sub) {
     if (sub && sub[0]) txt(f9, sub, W / 2, 160, GREY, 0, 2);
     /* autoria: discreta, al pie de la pantalla de inicio y de reposo */
     txt(f9, "Musica PSP " APP_VERSION, W / 2, 230, DIM, 0, 2);
-    txt(f9, "@nopi · github.com/psicalberto", W / 2, 245, DIM, 0, 2);
+    txt(f9, "@nopi · github.com/psicalberto/musica-psp", W / 2, 245, DIM, 0, 2);
 }
 /* ---------- panel del ecualizador (encima del estilo) ---------- */
 static void draw_eq(const UiState *s) {

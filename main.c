@@ -36,7 +36,7 @@ static void shot(const char *name) {
 }
 #endif
 
-PSP_MODULE_INFO("MusicaPSP", 0, 0, 8);   /* version visible: APP_VERSION en ui.h */
+PSP_MODULE_INFO("MusicaPSP", 0, 0, 9);   /* version visible: APP_VERSION en ui.h */
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(16384); /* fija: dejar memoria libre para ARK-4, codecs e hilos */
 
