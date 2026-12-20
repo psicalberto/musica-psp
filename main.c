@@ -16,6 +16,8 @@
 #include <pspdebug.h>
 #include <pspdisplay.h>
 #include <strings.h>
+#include <psprtc.h>
+#include <malloc.h>
 #include "decoder.h"
 #include "ui.h"
 #include "library.h"
@@ -66,19 +68,36 @@ static SceUID g_qlock = -1;
 static volatile int g_pos = 0, g_len = 0, g_rate = 0, g_kbps = 0, g_chans = 0, g_bits = 0, g_srate = 0;
 static volatile const char *g_fmt = "";
 int dec_len, dec_bits, dec_src_rate, dec_len_est;
+/* ---------- diagnostico en log.txt (para entender una caida en la consola real) ----------
+ * Cada hilo anota en que fase va y cuenta vueltas (latidos). Un hilo vigia avisa en el
+ * registro si alguno deja de avanzar (cuelgue), y el bucle principal escribe una linea de
+ * estado de vez en cuando. Si el registro no termina en "salida normal", la app se cayo
+ * despues de la ultima linea. */
+static volatile const char *g_fase_ui = "inicio", *g_fase_audio = "espera";
+/* carga del hilo de audio entre lineas de estado: decodificar + ecualizador por bloque */
+static volatile unsigned g_au_sum = 0, g_au_max = 0, g_au_n = 0, g_au_late = 0;
+static volatile unsigned g_latido_ui = 0, g_latido_audio = 0;
+static volatile int g_sw = 0;   /* 1 = la pista actual se decodifica por software (mpg123) */
 
 /* ---------- registro de arranque (log.txt en la carpeta de la app) ---------- */
 static char g_logpath[300] = "ms0:/PSP/GAME/MusicaPSP/log.txt";
+static SceUID g_logsema = -1;   /* un hilo a la vez escribe en log.txt */
 void logmsg(const char *fmt, ...) {
-    char b[300];
+    char b[512];
     va_list ap; va_start(ap, fmt);
     int n = vsnprintf(b, sizeof b - 2, fmt, ap);
     va_end(ap);
     if (n < 0) return;
     if (n > (int)sizeof b - 2) n = sizeof b - 2;
     b[n++] = '\n';
-    SceUID f = sceIoOpen(g_logpath, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
-    if (f >= 0) { sceIoWrite(f, b, n); sceIoClose(f); }
+    if (g_logsema >= 0) sceKernelWaitSema(g_logsema, 1, NULL);
+    static int nlin = 0;   /* tope: unas horas de lineas de estado, sin llenar la Memory Stick */
+    if (++nlin == 1501) { static const char t[] = "(tope de lineas alcanzado: no se anota mas)\n"; memcpy(b, t, sizeof t - 1); n = sizeof t - 1; }
+    if (nlin <= 1501) {
+        SceUID f = sceIoOpen(g_logpath, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+        if (f >= 0) { sceIoWrite(f, b, n); sceIoClose(f); }
+    }
+    if (g_logsema >= 0) sceKernelSignalSema(g_logsema, 1);
 }
 /* muestra el error en pantalla y espera a que se pulse HOME */
 static volatile int g_running;
@@ -338,18 +357,26 @@ static int play_track(int i, int start, int start_paused) {
     }
     int result = 1, cur = 0, mhz = d->cpu_mhz;
     long played = 0;
+    const char *fin = "fin del archivo";
+    int fin_n = 0;
+    {
+        const char *b = strrchr(tracks[i], '/');
+        logmsg("pista %d: %s (%s%s, %d Hz, %d kbps, %d s) desde %d s%s", i, b ? b + 1 : tracks[i], d->name,
+               d == &dec_mp3sw ? " por software" : "", rate, kbps, dec_len, start, start_paused ? " en pausa" : "");
+    }
     dsp_reset();
 #ifdef PERF
     unsigned last_out = 0;   /* por cancion: el hueco entre pistas no cuenta como retraso */
 #endif
     if (sceAudioSRCChReserve(BLOCK, rate, 2) >= 0) {
-        g_rate = rate; g_chans = ch; g_kbps = kbps; g_fmt = d->name;
+        g_rate = rate; g_chans = ch; g_kbps = kbps; g_fmt = d->name; g_sw = (d == &dec_mp3sw);
         g_len = dec_len; g_bits = dec_bits; g_srate = dec_src_rate;
         QLOCK(); g_cur = i; g_pos = 0; QUNLOCK();
         /* continuar donde se quedo */
         if (start > 0 && d->seek && (dec_len <= 0 || dec_len_est || start < dec_len - 1)) {
             g_pos = start;   /* mientras salta, la pantalla ya muestra el segundo */
             unsigned t0 = sceKernelGetSystemTimeLow();
+            g_fase_audio = "saltar al segundo guardado";
             int sk = d->seek(start);   /* -2: volvio al inicio */
             if (d == &dec_mp3sw)
                 logmsg("mp3: continuar por software a %d s: %s en %u ms (duracion %d s%s)", start, sk == 0 ? "ok" : "fallo, desde el inicio",
@@ -358,21 +385,32 @@ static int play_track(int i, int start, int start_paused) {
             else g_pos = 0;
         }
         if (start_paused) g_paused = 1;
+        fin = "salida de la app";
+        unsigned au_last = 0;   /* hora de la ultima salida de audio */
         while (g_running) {
-            if (g_req >= 0 || g_stop) { result = 0; break; }
+            g_latido_audio++;
+            if (g_req >= 0 || g_stop) { result = 0; fin = g_stop ? "detenida" : "otra cancion pedida"; break; }
             /* salvaguarda: si el decodificador no avisa del final, no sonar en silencio sin fin */
-            if (dec_len > 0 && !dec_len_est && played / rate > dec_len + dec_len / 2 + 10) break;
+            if (dec_len > 0 && !dec_len_est && played / rate > dec_len + dec_len / 2 + 10) { fin = "salvaguarda de duracion"; break; }
             /* duracion estimada (MP3 de tasa variable sin Xing): si se pasa, la barra crece con lo sonado */
             if (dec_len_est && played / rate >= g_len) g_len = played / rate + 1;
-            if (g_paused || g_susp) { sceKernelDelayThread(20000); continue; }
+            if (g_paused || g_susp) { g_fase_audio = g_susp ? "suspension" : "pausa"; au_last = 0; sceKernelDelayThread(20000); continue; }
 #ifdef PERF
             unsigned t0 = sceKernelGetSystemTimeLow();
 #endif
             /* con HOLD y MP3 por el Media Engine basta una CPU mas lenta (ahorra bateria) */
             int want = (g_hold && d == &dec_mp3) ? (dsp_busy() ? 166 : 133) : d->cpu_mhz;   /* con EQ o refuerzo, margen */
             if (want != mhz) { set_cpu(want); mhz = want; }
+            g_fase_audio = "decodificar";
+            unsigned au_t0 = sceKernelGetSystemTimeLow();
             int n = d->read(outbuf[cur], BLOCK);
+            g_fase_audio = "ecualizador";
             if (n > 0) dsp_process(outbuf[cur], n, rate, !g_hold);   /* ecualizador y vumetro */
+            {
+                unsigned au_t1 = sceKernelGetSystemTimeLow(), au_d = au_t1 - au_t0;
+                g_au_sum += au_d; g_au_n++; if (au_d > g_au_max) g_au_max = au_d;
+                if (au_last && au_t1 - au_last > (unsigned)(2 * BLOCK * 1000000 / rate)) g_au_late++;
+            }
 #ifdef PERF
             unsigned t1 = sceKernelGetSystemTimeLow();
             if (t1 - t0 > p_dec_max) p_dec_max = t1 - t0;
@@ -380,20 +418,30 @@ static int play_track(int i, int start, int start_paused) {
             if (last_out && t1 - last_out > (unsigned)(2 * BLOCK * 1000000 / rate)) p_late++;
             p_blocks++;
 #endif
-            if (n <= 0) { if (g_susp) continue; break; }   /* el archivo dejo de valer al dormir */
+            if (n <= 0) { if (g_susp) continue; fin = "fin del archivo"; if (n < 0) { fin = "error del decodificador"; fin_n = n; } break; }   /* el archivo dejo de valer al dormir */
             if (n < BLOCK) memset(outbuf[cur] + 2 * n, 0, (BLOCK - n) * 4);
+            g_fase_audio = "salida de audio";
             sceAudioSRCOutputBlocking(g_vol, outbuf[cur]);
+            au_last = sceKernelGetSystemTimeLow();
 #ifdef PERF
             last_out = sceKernelGetSystemTimeLow();
 #endif
             cur ^= 1;
             played += n;
             g_pos = played / rate;
-            if (n < BLOCK) break;
+            if (n < BLOCK) { fin = "fin del archivo"; break; }
         }
+        g_fase_audio = "liberar canal";
         while (sceAudioSRCChRelease() < 0) sceKernelDelayThread(1000);
-    }
+        logmsg("pista %d: termina a %d s de %d (%s%s%s)", i, g_pos, dec_len, fin,
+               (dec_len > 0 && !dec_len_est && g_pos + 3 < dec_len && !strcmp(fin, "fin del archivo")) ? ", antes de tiempo" : "",
+               fin_n ? ", ver codigo" : "");
+        if (fin_n) logmsg("pista %d: codigo del decodificador 0x%08X", i, fin_n);
+    } else logmsg("pista %d: no se pudo reservar el canal de audio", i);
+    g_sw = 0;
+    g_fase_audio = "cerrar archivo";
     d->close();
+    g_fase_audio = "espera";
     if (mhz != 222) set_cpu(222);   /* si se bajo por HOLD, volver a la normal */
     return result;
 }
@@ -435,6 +483,7 @@ static int q_step(int dir, int wrap) {
 }
 static int audio_thread(SceSize a, void *p) {
     while (g_running) {
+        g_latido_audio++;
         QLOCK();
         int r = g_req, rpos = g_req_pos, rpau = g_req_paused;
         if (r >= 0) { g_req = -1; g_paused = 0; g_req_pos = g_req_paused = 0; }
@@ -453,6 +502,29 @@ static int audio_thread(SceSize a, void *p) {
         if (g_stop) { g_stop = 0; g_req = -1; }
         if (g_req < 0) g_cur = -1;
         QUNLOCK();
+    }
+    return 0;
+}
+
+/* vigia: si un hilo deja de avanzar 5 s, lo anota (una vez por cuelgue) */
+static int vigia_thread(SceSize a, void *p) {
+    unsigned lu = g_latido_ui, la = g_latido_audio;
+    int su = 0, sa = 0, au = 0, aa = 0;
+    while (g_running) {
+        sceKernelDelayThread(1000000);
+        if (g_susp || g_woke) { lu = g_latido_ui; la = g_latido_audio; su = sa = 0; continue; }
+        if (g_latido_ui != lu) { lu = g_latido_ui; su = 0; if (au) { logmsg("vigia: el bucle principal volvio a avanzar"); au = 0; } }
+        else if (++su == 5) {
+            logmsg("vigia: el bucle principal no avanza hace 5 s (fase: %s; audio: %s, cancion %d en %d s)",
+                   g_fase_ui, g_fase_audio, g_cur, g_pos);
+            au = 1;
+        }
+        if (g_latido_audio != la) { la = g_latido_audio; sa = 0; if (aa) { logmsg("vigia: el audio volvio a avanzar"); aa = 0; } }
+        else if (++sa == 5) {
+            logmsg("vigia: el audio no avanza hace 5 s (fase: %s, cancion %d en %d s; pantalla: %s)",
+                   g_fase_audio, g_cur, g_pos, g_fase_ui);
+            aa = 1;
+        }
     }
     return 0;
 }
@@ -488,6 +560,7 @@ static int find_track(const char *path) {
  * el audio; al terminar, si la cancion que sonaba sigue ahi, continua en el mismo
  * segundo (su carpeta es la cola, como al abrir la app). Devuelve 0 si se actualizo. */
 static int refresh_library(int *qtmp) {
+    g_fase_ui = "actualizar biblioteca";
     char path[PATH_LEN] = "";
     int sec = 0, was_paused = g_paused;
     QLOCK();
@@ -543,8 +616,19 @@ int main(int argc, char *argv[]) {
     snprintf(g_logpath, sizeof g_logpath, "%s/log.txt", appdir);
     snprintf(g_cfgpath, sizeof g_cfgpath, "%s/ajustes.txt", appdir);
     load_settings();
-    sceIoRemove(g_logpath);
+    {   /* el registro anterior queda en log_anterior.txt (si la app se cayo, ahi esta lo que paso) */
+        char prev[320];
+        snprintf(prev, sizeof prev, "%s/log_anterior.txt", appdir);
+        sceIoRemove(prev);
+        if (sceIoRename(g_logpath, prev) < 0) sceIoRemove(g_logpath);
+    }
+    g_logsema = sceKernelCreateSema("log", 0, 1, 1, NULL);
     logmsg("Musica PSP v" APP_VERSION " - argv[0]=%s", argc > 0 && argv[0] ? argv[0] : "(nada)");
+    {
+        ScePspDateTime tm;
+        if (sceRtcGetCurrentClockLocalTime(&tm) >= 0)
+            logmsg("hora de la consola: %04d-%02d-%02d %02d:%02d:%02d", tm.year, tm.month, tm.day, tm.hour, tm.minute, tm.second);
+    }
     luz_cargar(appdir);
     logmsg("carpeta=%s memoria libre=%d KB", appdir, (int)(sceKernelTotalFreeMemSize() / 1024));
 
@@ -614,6 +698,9 @@ int main(int argc, char *argv[]) {
     SceUID at = sceKernelCreateThread("audio", audio_thread, 0x12, 0x40000, PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, 0);
     sceKernelStartThread(at, 0, 0);
     logmsg("hilo de audio 0x%08X, entrando al bucle principal", at);
+    SceUID vt = sceKernelCreateThread("vigia", vigia_thread, 0x11, 0x8000, PSP_THREAD_ATTR_USER, 0);
+    if (vt >= 0) sceKernelStartThread(vt, 0, 0);
+    logmsg("hilo vigia 0x%08X", vt);
 
     UiState st;
     memset(&st, 0, sizeof st);
@@ -637,7 +724,31 @@ int main(int argc, char *argv[]) {
     unsigned old = 0, frame = 0;
     int hold = 0;
     SceCtrlData pad;
+    unsigned fr_sum = 0, fr_max = 0, fr_n = 0;   /* tiempo de dibujo (para la linea de estado) */
+    SceInt64 t_app = sceKernelGetSystemTimeWide(), t_est = t_app;
+    int n_est = 0;
     while (g_running) {
+        g_latido_ui++;
+        g_fase_ui = "botones";
+        {   /* linea de estado: cada 30 s los primeros 10 min, despues cada 2 min */
+            SceInt64 tn = sceKernelGetSystemTimeWide();
+            if (tn - t_est >= (n_est < 20 ? 30000000LL : 120000000LL)) {
+                t_est = tn; n_est++;
+                int secs = (int)((tn - t_app) / 1000000LL);
+                unsigned an = g_au_n, as = g_au_sum, am = g_au_max, al = g_au_late;
+                g_au_sum = g_au_max = g_au_n = g_au_late = 0;
+                struct mallinfo mi = mallinfo();
+                logmsg("estado %d:%02d: cancion %d en %d s%s%s, %s%s, estilo %d, pantalla %d, dibujo media %u us max %u us, "
+                       "audio media %u us max %u us de %u us, tardios %u, monton usado %d KB, libre %d KB (bloque %d KB), pila audio libre %d KB, cpu %d MHz, bateria %d%%",
+                       secs / 60, secs % 60, g_cur, g_pos, g_paused ? " (pausa)" : "", g_hold ? " (HOLD)" : "",
+                       (const char *)g_fmt, g_sw ? " por software" : "", st.style, st.screen, fr_n ? fr_sum / fr_n : 0, fr_max,
+                       an ? as / an : 0, am, g_rate > 0 ? (unsigned)(BLOCK * 1000000LL / g_rate) : 0, al,
+                       (int)(mi.uordblks / 1024), (int)(sceKernelTotalFreeMemSize() / 1024), (int)(sceKernelMaxFreeMemSize() / 1024),
+                       (int)(sceKernelGetThreadStackFreeSize(at) / 1024), scePowerGetCpuClockFrequency(),
+                       scePowerIsBatteryExist() ? scePowerGetBatteryLifePercent() : -1);
+                fr_sum = fr_max = fr_n = 0;
+            }
+        }
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) if (ev.type == SDL_QUIT) g_running = 0;
         sceCtrlPeekBufferPositive(&pad, 1);
@@ -669,6 +780,8 @@ int main(int argc, char *argv[]) {
         /* HOLD: no se dibuja nada y se apaga la luz; la musica sigue y la CPU baja si se puede */
         g_hold = (now & PSP_CTRL_HOLD) != 0;
         if (g_hold) {
+            g_fase_ui = "HOLD";
+            if (!was_hold) logmsg("HOLD activado (cancion %d en %d s)", g_cur, g_pos);
             if (!was_hold || (g_luz_resync && !g_woke)) {
                 if (!was_hold) { ui_message("Pantalla en reposo", "HOLD activado: la música sigue sonando"); SDL_RenderPresent(ren); }
                 if (g_luz_resync) { g_luz_off = 0; g_luz_resync = 0; }   /* tras despertar: volver a apagar */
@@ -688,6 +801,7 @@ int main(int argc, char *argv[]) {
             sceKernelDelayThread(100000);
             continue;
         }
+        if (was_hold) logmsg("HOLD desactivado (cancion %d en %d s)", g_cur, g_pos);
         if (was_hold || g_luz_resync) { g_luz_resync = 0; luz(1); }
         was_hold = 0;
         const unsigned rep = PSP_CTRL_UP | PSP_CTRL_DOWN;
@@ -853,7 +967,14 @@ int main(int argc, char *argv[]) {
         static unsigned fsum = 0, fmax = 0, fn = 0, lastsc = 99, lastst = 99;
         unsigned ft0 = sceKernelGetSystemTimeLow();
 #endif
+        g_fase_ui = "dibujo";
+        unsigned fr_t0 = sceKernelGetSystemTimeLow();
         ui_draw(&st, frame++);
+        {
+            unsigned fd = sceKernelGetSystemTimeLow() - fr_t0;
+            fr_sum += fd; fr_n++; if (fd > fr_max) fr_max = fd;
+        }
+        g_fase_ui = "presentar";
 #ifdef PERF
         unsigned fd = sceKernelGetSystemTimeLow() - ft0;
         fsum += fd; if (fd > fmax) fmax = fd; fn++;
@@ -884,10 +1005,12 @@ int main(int argc, char *argv[]) {
     luz(1);
     if (g_cur >= 0) { snprintf(cfg_track, sizeof cfg_track, "%s", tracks[g_cur]); cfg_sec = g_pos; }
     save_settings();
+    logmsg("saliendo (HOME)");
     g_stop = 1;
     sceKernelWaitThreadEnd(at, NULL);
     sceMp3TermResource();
     set_cpu(222);
+    logmsg("salida normal");
     SDL_Quit();
     sceKernelExitGame();
     return 0;
