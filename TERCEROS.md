@@ -2,13 +2,19 @@
 
 El código de Musica PSP está bajo licencia MIT (ver `LICENSE`). El `EBOOT.PBP`
 compilado incluye, enlazadas de forma estática, estas bibliotecas de
-[pspdev](https://github.com/pspdev), cada una con su propia licencia:
+[pspdev](https://github.com/pspdev), cada una con su propia licencia. Los textos completos de estas licencias van en
+la carpeta `licencias/` del zip de cada versión, en Releases.
 
 | Componente | Licencia | Notas |
 |---|---|---|
 | PSPSDK | BSD | Kit de desarrollo de PSP |
 | SDL2 | zlib | |
 | SDL2_ttf | zlib | Usa FreeType (FreeType License / GPLv2): *Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved.* |
+| HarfBuzz | "Old MIT" | © Google, Inc. y otros (usada por SDL2_ttf) |
+| libpng | PNG Reference Library License v2 | © Cosmin Truta, Glenn Randers-Pehrson y otros |
+| zlib | zlib | © Jean-loup Gailly y Mark Adler |
+| bzip2 (libbzip2) | BSD (tipo) | *This program, "bzip2", the associated library "libbzip2", and all documentation, are copyright © 1996-2010 Julian R Seward. All rights reserved.* |
+| PSPGL | BSD de 3 cláusulas | © 2005 Holger Waechtler, © 2005 Jeremy Fitzhardinge (usada por SDL2 en la PSP) |
 | libvorbis, libogg | BSD de 3 cláusulas | © Xiph.Org Foundation |
 | libFLAC | BSD de 3 cláusulas | © Xiph.Org Foundation y colaboradores |
 | mpg123 (libmpg123) | LGPL 2.1 | Ver abajo |

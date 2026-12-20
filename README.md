@@ -35,7 +35,7 @@ de pantalla (Hi-Fi, casete transparente, vinilo y vidrio oscuro).
 | ◄ ► | Cambiar entre menú y lista | |
 | ▲ ▼ | Moverse | Cambiar de estilo |
 | L / R | Página anterior / siguiente | Canción anterior / siguiente |
-| △ | | Aleatorio |
+| △ | Aleatorio | Aleatorio |
 | □ | Parar | Parar |
 | SELECT | Pausa | Ecualizador |
 | START | Ir a "Ahora suena" | Ir a la biblioteca |
@@ -57,11 +57,11 @@ oye bajo, revisa que AVLS esté desactivado en Ajustes → Ajustes de sonido.
 
 ## Instalación en la PSP
 
-1. Descarga el archivo `MusicaPSP-vX.Y.Z.zip` de la última versión en la
+1. Descarga el archivo `MusicaPSP-vX.Y.zip` de la última versión en la
    sección **Releases** de este repositorio. El `EBOOT.PBP` compilado no está en
    el código fuente: se publica solo ahí (o puedes compilarlo tú, ver abajo).
 2. Conecta la PSP al ordenador en modo USB.
-3. Descomprime el zip en la raíz de la Memory Stick. Crea la carpeta
+3. Descomprime el zip en la raíz de la Memory Stick. Queda la carpeta
    `PSP/GAME/MusicaPSP` con:
    - `EBOOT.PBP`
    - `luz.prx` (apaga la pantalla con HOLD; sin él la app funciona igual,

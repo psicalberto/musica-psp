@@ -35,7 +35,7 @@ screen styles (Hi-Fi, clear cassette, vinyl and dark glass). The interface is in
 | ◄ ► | Switch between menu and list | |
 | ▲ ▼ | Move | Change style |
 | L / R | Previous / next page | Previous / next track |
-| △ | | Shuffle |
+| △ | Shuffle | Shuffle |
 | □ | Stop | Stop |
 | SELECT | Pause | Equalizer |
 | START | Go to "Now playing" | Go to the library |
@@ -56,7 +56,7 @@ sounds quiet, check that AVLS is off in Settings → Sound Settings.
 
 ## Installing on the PSP
 
-1. Download the `MusicaPSP-vX.Y.Z.zip` file of the latest version from this
+1. Download the `MusicaPSP-vX.Y.zip` file of the latest version from this
    repository's **Releases** section. The compiled `EBOOT.PBP` is not part of
    the source code: it is only published there (or you can build it yourself,
    see below).
